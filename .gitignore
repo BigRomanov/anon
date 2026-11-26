@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Client data must never enter this repository (see docs/design.md §10.2)
+anon-data/
+*.db
+*.db-journal
+*.db-wal
+originals/
+output/
+work/
+reports/
+
+# Synthetic fixtures are generated, not committed
+synthetic/

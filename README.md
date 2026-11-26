@@ -14,3 +14,16 @@ data replaced by consistent fictitious values, so they can be used safely with A
 
 Client originals, vaults and work files never live in this repository. They live under the data root
 (`~/anon-data` by default). Only a client's `output/` folder is safe to open with AI tools.
+
+## Development
+
+```bash
+uv sync                                         # install dependencies
+uv run pytest                                   # run the test suite (uses an in-memory keychain)
+uv run anon init acme-family-office             # create a client workspace and encrypted vault
+uv run anon clients                             # list clients; * marks the active one
+uv run anon use acme-family-office              # switch the active client
+cd tests && uv run python -m fixtures.synth /tmp/synthetic   # build synthetic sample documents
+```
+
+Develop and test only with synthetic documents. Never open real client files with AI tools.

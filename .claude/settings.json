@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(~/anon-data/**)",
+      "Edit(~/anon-data/**)",
+      "Bash(*anon-data*)"
+    ]
+  }
+}

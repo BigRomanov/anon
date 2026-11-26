@@ -1,0 +1,39 @@
+[project]
+name = "anon"
+version = "0.1.0"
+description = "Creates visually identical replicas of financial documents with consistent fictitious private data"
+readme = "README.md"
+authors = [
+    { name = "bigromanov" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "faker>=40.63.0",
+    "keyring>=25.7.0",
+    "pydantic>=2.14.4",
+    "sqlcipher3-wheels>=0.5.7",
+    "typer>=0.29.2",
+]
+
+[project.scripts]
+anon = "anon.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "openpyxl>=3.1.5",
+    "pypdf>=7.1.1",
+    "pytest>=9.2.0",
+    "reportlab>=5.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+pythonpath = ["tests"]
+
+[tool.ruff]
+line-length = 120
