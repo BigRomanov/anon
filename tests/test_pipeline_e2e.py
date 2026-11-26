@@ -123,7 +123,7 @@ def test_xlsx_keeps_chart_and_untouched_parts(synthetic: Path) -> None:
 def test_pending_items_block_apply(synthetic: Path) -> None:
     invoke("ingest", *originals(synthetic))
     invoke("detect")
-    assert "signature" in invoke("review")
+    assert "signature" in invoke("review", "list")
     result = runner.invoke(cli.app, ["apply"])
     assert result.exit_code == 0
     ws = workspace.client_workspace("acme")

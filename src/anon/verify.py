@@ -7,6 +7,7 @@ client vault. It has no override: it is what protects against AI-tool exposure.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -86,20 +87,26 @@ def leak_scan(path: Path, format: str, aliases: list[tuple[str, str, str, str]],
 
 
 def redetect(path: Path, format: str, rendered: set[str], tokens: list[str], public: list[str],
-             kept_types: set[str]) -> GateResult:
-    """Gate 2: nothing private-looking remains that is not one of our fakes; no lone original name token."""
+             kept_types: set[str], allowed: Callable[[str], list[str]] | None = None) -> GateResult:
+    """Gate 2: nothing private-looking remains that is not one of our fakes; no lone original name token.
+
+    ``allowed`` returns the phrases of a text that reviewer ``allow`` rules exempt from this gate.
+    """
     ir = extract(path, format)
     rendered_norm = {re.sub(r"[^A-Za-z0-9]", "", r).upper() for r in rendered}
     problems = []
     for block in ir.blocks:
         text, _ = ir.block_text(block)
+        if allowed is not None:
+            text = _without(text, allowed(text))
         for det in regex.detect(block.id, text):
             if det.type in kept_types:
                 continue
             norm = normalize(det.type, det.text)
             if det.text not in rendered and re.sub(r"[^A-Za-z0-9]", "", norm).upper() not in rendered_norm:
                 problems.append(f"unexplained {det.type} in {block.label}")
-    text = _without("\n".join(s.text for s in ir.spans), public + sorted(rendered))
+    text = "\n".join(s.text for s in ir.spans)
+    text = _without(text, public + sorted(rendered) + (allowed(text) if allowed is not None else []))
     for token in tokens:
         if len(token) >= MIN_TOKEN_LEN and re.search(rf"(?<![\w]){re.escape(token)}(?![\w])", text, re.IGNORECASE):
             problems.append("original name token still present")

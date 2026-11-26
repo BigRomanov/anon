@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
-from anon import keys, pipeline, workspace
+from anon import keys, pipeline, review, workspace
+from anon import ui
+from anon import rules as rules_mod
 from anon.detect.llm import OpenAIClassifier
 from anon.fakes.render import FakeFactory
 from anon.policy import Policy
@@ -26,6 +29,8 @@ review_app = typer.Typer(help="List and decide review items.", invoke_without_co
 app.add_typer(review_app, name="review")
 map_app = typer.Typer(help="Inspect the original-to-fake map.")
 app.add_typer(map_app, name="map")
+rules_app = typer.Typer(help="Client rules and the global public-entity list.", no_args_is_help=True)
+app.add_typer(rules_app, name="rules")
 
 
 def _fail(message: str) -> None:
@@ -191,7 +196,7 @@ def run(docs: DocsArgument = None, no_llm: NoLlmOption = False, client: ClientOp
     except ERRORS as exc:
         _fail(str(exc))
     if pending:
-        typer.echo(f"{pending} item(s) wait for review: run `anon review`.")
+        typer.echo(f"{pending} item(s) wait for review: run `anon review` (or `anon review list`).")
     if failures:
         raise typer.Exit(1)
 
@@ -221,62 +226,195 @@ def verify(docs: DocsArgument = None, client: ClientOption = None) -> None:
         raise typer.Exit(1)
 
 
+WARNING = "Shows original values: do not paste this output into AI tools."
+
+
+def _service(client: str | None) -> tuple[review.ReviewService, Vault]:
+    ws, vault = _session(client)
+    return review.ReviewService(ws, vault), vault
+
+
+def _review_action(ctx: typer.Context, action: Callable[[review.ReviewService], str]) -> None:
+    try:
+        service, vault = _service(ctx.obj)
+        with vault:
+            message = action(service)
+    except (*ERRORS, review.ReviewError, rules_mod.RuleError) as exc:
+        _fail(str(exc))
+    typer.echo(message)
+
+
 @review_app.callback()
-def review_list(ctx: typer.Context, client: ClientOption = None) -> None:
-    """List pending review items, grouped by entity."""
+def review_main(ctx: typer.Context, client: ClientOption = None,
+                port: Annotated[int, typer.Option(help="Local port for the review app.")] = 8501) -> None:
+    """Open the review app in the browser (or use a subcommand)."""
     ctx.obj = client
     if ctx.invoked_subcommand is not None:
         return
     try:
-        _ws, vault = _session(client)
+        ws = workspace.resolve_client(client)
+    except workspace.WorkspaceError as exc:
+        _fail(str(exc))
+    _banner(ws.name)
+    typer.secho("The review app shows original values. Use a browser profile without AI extensions.",
+                fg=typer.colors.YELLOW, err=True)
+    raise typer.Exit(ui.launch(ws.name, port))
+
+
+@review_app.command("list")
+def review_list(ctx: typer.Context) -> None:
+    """List pending review items, grouped by entity."""
+    try:
+        service, vault = _service(ctx.obj)
         with vault:
-            pending = vault.occurrences(status="pending")
-            paths = {d["doc_id"]: d["path"] for d in vault.documents()}
+            groups = service.queue()
+            failed = service.failed_documents()
     except ERRORS as exc:
         _fail(str(exc))
-    if not pending:
+    if not groups and not failed:
         typer.echo("Nothing to review.")
         return
-    typer.secho("Shows original values: do not paste this output into AI tools.", fg=typer.colors.YELLOW, err=True)
-    groups: dict[str, list[dict]] = defaultdict(list)
-    for occ in pending:
-        groups[occ["entity_id"]].append(occ)
-    for occs in groups.values():
-        first = occs[0]
-        ids = ",".join(str(o["id"]) for o in occs)
-        where = sorted({paths[o["doc_id"]] for o in occs})
-        typer.echo(f"[{ids}] {first['type']:<16} {first['action']:<7} {first['surface']!r:<32} "
-                   f"conf {first['confidence']:.2f}  {first['reason']}  in {', '.join(where)}")
-    typer.echo("Accept with `anon review accept <ids>` (or --all); keep the original with `anon review reject <ids>`.")
+    typer.secho(WARNING, fg=typer.colors.YELLOW, err=True)
+    for g in groups:
+        ids = ",".join(str(o["id"]) for o in g.occurrences)
+        surfaces = " | ".join(repr(s) for s in g.surfaces) or f"({g.entity.type})"
+        proposal = f"-> {g.preview!r}" if g.preview else (f"!! {g.preview_error}" if g.preview_error else "")
+        typer.echo(f"{g.entity.id} [{ids}] {g.entity.type:<16} {g.action:<7} {surfaces} {proposal}  "
+                   f"conf {g.confidence:.2f}  {'; '.join(g.reasons)}  in {', '.join(g.documents)}")
+    for doc in failed:
+        problems = {name: gate["problems"] for name, gate in doc["gates"].items() if not gate["passed"]}
+        typer.secho(f"FAILED {doc['path']}: {problems}", fg=typer.colors.RED)
+    typer.echo("Decide with `anon review accept|reject <ids>` or per entity with --entity; see `anon review --help`.")
 
 
-def _decide(client: str | None, ids: list[int], all_: bool, status: str, action: str | None) -> None:
-    try:
-        _ws, vault = _session(client)
-        with vault:
-            targets = [o["id"] for o in vault.occurrences(status="pending")] if all_ else ids
-            vault.set_occurrence_status(targets, status, action)
-            for doc in vault.documents():
-                pipeline.refresh_state(vault, doc["doc_id"])
-    except ERRORS as exc:
-        _fail(str(exc))
-    typer.echo(f"{status.capitalize()} {len(targets)} item(s).")
-
-
-IdsArgument = Annotated[list[int] | None, typer.Argument(help="Occurrence ids from `anon review`.")]
+IdsArgument = Annotated[list[int] | None, typer.Argument(help="Occurrence ids from `anon review list`.")]
 AllOption = Annotated[bool, typer.Option("--all", help="Apply to every pending item.")]
+EntityOption = Annotated[str | None, typer.Option("--entity", "-e", help="Every pending item of this entity.")]
+EntityArgument = Annotated[str, typer.Argument(help="Entity id from `anon review list`.")]
+
+
+def _decide(ctx: typer.Context, ids: list[int] | None, all_: bool, entity: str | None, accept: bool) -> None:
+    verb = "Accepted" if accept else "Kept original at"
+
+    def run(service: review.ReviewService) -> str:
+        if all_ and accept:
+            n = service.accept_all()
+        elif all_:
+            raise review.ReviewError("Rejecting everything is not supported; reject by id or entity.")
+        elif entity:
+            n = service.decide_entity(entity, accept)
+        else:
+            n = service.decide(ids or [], accept)
+        return f"{verb} {n} item(s)."
+    _review_action(ctx, run)
 
 
 @review_app.command("accept")
-def review_accept(ctx: typer.Context, ids: IdsArgument = None, all_: AllOption = False) -> None:
+def review_accept(ctx: typer.Context, ids: IdsArgument = None, all_: AllOption = False,
+                  entity: EntityOption = None) -> None:
     """Accept the proposed action (replace or remove)."""
-    _decide(ctx.obj, ids or [], all_, "accepted", None)
+    _decide(ctx, ids, all_, entity, True)
 
 
 @review_app.command("reject")
-def review_reject(ctx: typer.Context, ids: IdsArgument = None, all_: AllOption = False) -> None:
+def review_reject(ctx: typer.Context, ids: IdsArgument = None, entity: EntityOption = None) -> None:
     """Keep the original text at these occurrences."""
-    _decide(ctx.obj, ids or [], all_, "rejected", "keep")
+    _decide(ctx, ids, False, entity, False)
+
+
+@review_app.command("public")
+def review_public(ctx: typer.Context, entity: EntityArgument,
+                  global_: Annotated[bool, typer.Option("--global", help="Also add to the global public list.")]
+                  = False) -> None:
+    """Mark an entity public: keep it everywhere in this client's documents."""
+    _review_action(ctx, lambda s: (s.mark_public(entity, global_), f"{entity} is public.")[1])
+
+
+@review_app.command("private")
+def review_private(ctx: typer.Context, entity: EntityArgument) -> None:
+    """Mark an entity private: replace it everywhere."""
+    _review_action(ctx, lambda s: (s.mark_private(entity), f"{entity} is private.")[1])
+
+
+@review_app.command("type")
+def review_type(ctx: typer.Context, entity: EntityArgument, type: Annotated[str, typer.Argument()],
+                role: Annotated[str | None, typer.Option(help="e.g. investor, beneficiary, public_staff")] = None) -> None:
+    """Change an entity's type (and role); policy and fakes are recomputed."""
+    _review_action(ctx, lambda s: (s.change_type(entity, type, role), f"{entity} is now {type}.")[1])
+
+
+@review_app.command("merge")
+def review_merge(ctx: typer.Context, source: EntityArgument, target: EntityArgument) -> None:
+    """Fold SOURCE into TARGET: they are the same person, entity or account."""
+    _review_action(ctx, lambda s: (s.merge(source, target), f"Merged {source} into {target}.")[1])
+
+
+@review_app.command("split")
+def review_split(ctx: typer.Context, entity: EntityArgument,
+                 surface: Annotated[str, typer.Argument(help="The alias to separate.")]) -> None:
+    """Separate a wrongly merged alias into a new entity; its items return to review."""
+    _review_action(ctx, lambda s: f"New entity {s.split(entity, surface)}.")
+
+
+@review_app.command("fake")
+def review_fake(ctx: typer.Context, entity: EntityArgument, value: Annotated[str, typer.Argument()]) -> None:
+    """Set an entity's fake by hand (checked for format, collisions and font fit)."""
+    _review_action(ctx, lambda s: (s.edit_fake(entity, value), f"Fake for {entity} updated.")[1])
+
+
+@review_app.command("add")
+def review_add(ctx: typer.Context, text: Annotated[str, typer.Argument(help="The missed value, as it appears.")],
+               type: Annotated[str, typer.Option("--type", "-t")] = "person",
+               role: Annotated[str | None, typer.Option()] = None) -> None:
+    """Add a value the detectors missed; every occurrence in the client's documents is replaced."""
+    def run(service: review.ReviewService) -> str:
+        entity_id, found = service.add_span(text, type, role)
+        return f"{entity_id}: {found} new occurrence(s) found."
+    _review_action(ctx, run)
+
+
+@rules_app.callback()
+def rules_main(ctx: typer.Context, client: ClientOption = None) -> None:
+    ctx.obj = client
+
+
+@rules_app.command("list")
+def rules_list(ctx: typer.Context) -> None:
+    """List client rules and the global public list."""
+    def run(service: review.ReviewService) -> str:
+        rows = [f"{r.scope:<6} {r.id!s:>4}  {r.action:<7} {r.pattern_kind:<10} {r.pattern!r}"
+                f"{'  ' + r.entity_type if r.entity_type else ''}{'/' + r.role if r.role else ''}"
+                for r in service.rules()]
+        return "\n".join(rows) or "No rules."
+    typer.secho(WARNING, fg=typer.colors.YELLOW, err=True)
+    _review_action(ctx, run)
+
+
+@rules_app.command("add")
+def rules_add(ctx: typer.Context, pattern: Annotated[str, typer.Argument()],
+              action: Annotated[str, typer.Option(help="public, private or allow")] = "public",
+              kind: Annotated[str, typer.Option(help="exact, normalized or regex")] = "exact",
+              type: Annotated[str | None, typer.Option("--type", "-t")] = None,
+              role: Annotated[str | None, typer.Option()] = None,
+              global_: Annotated[bool, typer.Option("--global", help="Global public list (public only).")]
+              = False) -> None:
+    """Add a rule and apply it to documents already detected."""
+    _review_action(ctx, lambda s: s.add_rule(pattern, action, kind, type, role, "global" if global_ else "client"))
+
+
+@rules_app.command("remove")
+def rules_remove(ctx: typer.Context, rule: Annotated[str, typer.Argument(help="Client rule id, or a global pattern.")],
+                 global_: Annotated[bool, typer.Option("--global")] = False) -> None:
+    """Remove a client rule by id, or a pattern from the global public list."""
+    def run(service: review.ReviewService) -> str:
+        if global_:
+            rules_mod.remove_global(rule)
+        else:
+            if not rule.isdigit():
+                raise review.ReviewError("Client rules are removed by id.")
+            service.delete_rule(int(rule))
+        return "Removed. Run `anon detect` to re-evaluate documents."
+    _review_action(ctx, run)
 
 
 @map_app.command("show")
@@ -294,7 +432,7 @@ def map_show(client: ClientOption = None) -> None:
             fakes = {eid: vault.get_fake(eid) for eid in by_entity}
     except ERRORS as exc:
         _fail(str(exc))
-    typer.secho("Shows original values: do not paste this output into AI tools.", fg=typer.colors.YELLOW, err=True)
+    typer.secho(WARNING, fg=typer.colors.YELLOW, err=True)
     for eid, surfaces in by_entity.items():
         fake = fakes[eid] or "(token-mapped)"
         typer.echo(f"{eid} {types[eid]:<16} {' | '.join(surfaces)}  ->  {fake}")

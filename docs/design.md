@@ -70,7 +70,15 @@ Every operation runs against exactly one client vault, created with `anon init <
 | `anon use <client>` | Set the active client |
 | `anon ingest <paths>` | Copy and register originals |
 | `anon detect [docs]` | Extract, detect, resolve, queue for review |
-| `anon review` | Open the review app |
+| `anon review` | Open the review app (local Streamlit, 127.0.0.1 only) |
+| `anon review list` | Print the queue and failed documents |
+| `anon review accept\|reject [ids] [--entity E] [--all]` | Accept the proposal, or keep the original |
+| `anon review public\|private <entity> [--global]` | Mark an entity public (optionally on the global list) or private |
+| `anon review type <entity> <type> [--role R]` | Change type or role; policy and fakes are recomputed |
+| `anon review merge <source> <target>` / `split <entity> <alias>` | Join entities, or separate a wrongly merged alias |
+| `anon review fake <entity> <value>` | Set a fake by hand, checked for format, checksum, collisions and font fit |
+| `anon review add <text> --type T` | Add a missed value; every occurrence in the client's documents is found |
+| `anon rules list\|add\|remove` | Client rules and the global public-entity list |
 | `anon apply [docs]` | Rewrite, verify, write to output |
 | `anon run [docs]` | Detect and apply in one step |
 | `anon status` | Document states and gate results |
@@ -170,8 +178,8 @@ All client data lives under a data root outside the code repo, `~/anon-data` by 
     vault.db         encrypted vault
     policy.yaml      client overrides
   global/
-    public_entities.db
-    templates.db
+    public_entities.json   public rules only, shared by all clients
+    document_index.json    sha256 -> client, blocks cross-client ingest
   config.toml        data root, active client
 ```
 
@@ -434,18 +442,35 @@ A local Streamlit app shows every item the pipeline is not sure about, in contex
 | Action | Effect |
 | --- | --- |
 | Accept | apply the proposed action and fake |
-| Reject | keep the original text at this occurrence |
+| Keep original (reject) | keep the original text at these occurrences; the gates treat it as approved there |
 | Change type or role | re-run policy and fake generation for the entity |
-| Mark public | keep it, and add it to the global public-entity list |
-| Merge / split | join two entities or separate a wrongly merged alias |
-| Edit fake | set the fake value by hand; it is still checked for format and fit |
-| Add missed span | select text the detectors missed; every occurrence in the client's corpus is found and queued |
-| Draw removal region | mark a signature or stamp area by hand |
+| Mark public | keep it everywhere, and optionally add it to the global public-entity list |
+| Mark private | replace it everywhere (undo of a wrong public reading) |
+| Merge / split | join two entities or separate a wrongly merged alias; split-off occurrences return to review |
+| Edit fake | set the fake value by hand; it is checked for format, checksum, collisions and fit |
+| Add missed span | type the text the detectors missed; every occurrence in the client's corpus is found and replaced |
+| Draw removal region | mark a signature or stamp area by hand (phase 4, with the overlay fallback) |
 | Make rule | turn the decision into a client rule, or a global rule for public entities |
+
+Decisions are per entity. An entity that still has a pending occurrence keeps every new occurrence pending
+too, so a confident vault match in a later document never pre-empts the reviewer. Previews of fakes are
+computed without writing to the vault, so a value the reviewer then rejects leaves no mapping behind.
+
+Editing a name fake changes the name tokens, so every name sharing those words changes with it (the
+person, their trust and their email stay consistent).
+
+The app only listens on 127.0.0.1, has telemetry off and shows original values. It should be opened in a
+browser profile without AI extensions, since those can read the page.
 
 ### 8.4 Rules
 
-Rules are matched before the LLM runs (detector layer 3). A rule has a pattern (exact text, normalized text or regex), a scope (this client or global) and an action. Global rules may only mark things public; any rule that replaces private data stays per client.
+Rules are matched before the LLM runs (detector layer 3). A rule has a pattern (exact text, normalized text or regex), a scope (this client or global) and an action:
+
+- `public`: keep the text everywhere; matching entities become public at once.
+- `private`: replace the text everywhere as the given type; documents already detected are rescanned.
+- `allow`: the text is not sensitive here (for example "Purchase Price" when Price is an investor's surname). Detections inside it are dropped and the re-detection gate ignores it. Known private values (vault matches) still win, and the leak scan has no override.
+
+Global rules may only mark things public, and only names, organizations and addresses; any rule that replaces private data stays per client. The global list is `global/public_entities.json`.
 
 ## 9. Verification gates
 

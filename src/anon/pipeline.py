@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from anon import rules as rules_mod
 from anon import verify, workspace
 from anon.adapters import csv as csv_adapter
 from anon.adapters import pdf as pdf_adapter
@@ -92,19 +93,27 @@ def _glyphs(ir: DocumentIR, pieces: list[list[Any]]) -> list[str | None]:
     return out
 
 
-def _run_detectors(ir: DocumentIR, matcher: VaultMatcher, classifier: llm.Classifier | None,
-                   known_private: list[str], known_public: list[str]) -> list[Detection]:
+def load_rules(vault: Vault) -> rules_mod.RuleMatcher:
+    return rules_mod.RuleMatcher(rules_mod.from_vault(vault.rules()) + rules_mod.load_global())
+
+
+def _run_detectors(ir: DocumentIR, matcher: VaultMatcher, rule_matcher: rules_mod.RuleMatcher,
+                   classifier: llm.Classifier | None, known_private: list[str],
+                   known_public: list[str]) -> list[Detection]:
     found: list[Detection] = list(columns.detect(ir))
+    allowed: dict[str, list[tuple[int, int]]] = {}
     for block in ir.blocks:
         text, _ = ir.block_text(block)
         if not text.strip():
             continue
         found += regex.detect(block.id, text)
         found += matcher.detect(block.id, text)
+        found += rule_matcher.detect(block.id, text)
+        allowed[block.id] = rule_matcher.allowed(block.id, text)
         if classifier is not None:
             findings = classifier.classify(block.label, text, known_private, known_public)
             found += llm.to_detections(block.id, text, findings)
-    return found
+    return rules_mod.drop_allowed(found, allowed)
 
 
 def _matcher(vault: Vault) -> VaultMatcher:
@@ -114,7 +123,32 @@ def _matcher(vault: Vault) -> VaultMatcher:
 def _known(vault: Vault) -> tuple[list[str], list[str]]:
     private = sorted({surface for _, etype, surface, _ in vault.private_aliases_with_types()
                       if etype in ("person", "investing_entity")})
-    return private, sorted(set(vault.public_aliases()))
+    global_public = [r.pattern for r in rules_mod.load_global() if r.pattern_kind == "exact"]
+    return private, sorted(set(vault.public_aliases()) | set(global_public))
+
+
+def _occurrence_row(ir: DocumentIR, vault: Vault, resolver: Resolver, policy: Policy, det: Detection,
+                    doc_id: str) -> dict[str, Any]:
+    entity_id = resolver.resolve(det, doc_id)
+    entity = vault.get_entity(entity_id)
+    if entity is not None and not entity.is_public and det.is_public:
+        det = det.model_copy(update={"is_public": False, "confidence": min(det.confidence, 0.5),
+                                     "reason": det.reason + "; vault knows this as private"})
+    elif entity is not None and entity.is_public and not det.is_public and det.detector != "vault":
+        det = det.model_copy(update={"is_public": True, "reason": det.reason + "; vault knows this as public"})
+    decision = policy.decide(det)
+    status = decision.status
+    if status == "auto" and vault.occurrences(status="pending", entity_id=entity_id):
+        # The entity is still waiting for a reviewer: a later, more confident match must not pre-empt that.
+        status = "pending"
+    pieces = _pieces(ir, det)
+    return {
+        "entity_id": entity_id,
+        "locator": {"block": det.block_id, "start": det.start, "end": det.end, "pieces": pieces,
+                    "glyphs": _glyphs(ir, pieces)},
+        "action": decision.action, "surface": det.text, "confidence": det.confidence,
+        "detector": det.detector, "status": status, "reason": det.reason,
+    }
 
 
 def detect_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, Any],
@@ -122,12 +156,12 @@ def detect_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, 
     path = ws.originals / doc["path"]
     ir = EXTRACTORS[doc["format"]](path, doc["doc_id"])
     private, public = _known(vault)
-    first = merge.merge(_run_detectors(ir, _matcher(vault), classifier, private, public))
+    rule_matcher = load_rules(vault)
+    first = merge.merge(_run_detectors(ir, _matcher(vault), rule_matcher, classifier, private, public))
 
     resolver = Resolver(vault)
-    resolved: dict[int, str] = {}
-    for i, det in enumerate(first):
-        resolved[i] = resolver.resolve(det, doc["doc_id"])
+    for det in first:
+        resolver.resolve(det, doc["doc_id"])
 
     # Second pass: values first learned on a later page or block (e.g. a name in the metadata).
     matcher = _matcher(vault)
@@ -139,21 +173,9 @@ def detect_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, 
 
     rows, counts = [], defaultdict(int)
     for det in final:
-        entity_id = resolver.resolve(det, doc["doc_id"])
-        entity = vault.get_entity(entity_id)
-        if entity is not None and not entity.is_public and det.is_public:
-            det = det.model_copy(update={"is_public": False, "confidence": min(det.confidence, 0.5),
-                                         "reason": det.reason + "; vault knows this as private"})
-        decision = policy.decide(det)
-        pieces = _pieces(ir, det)
-        rows.append({
-            "entity_id": entity_id,
-            "locator": {"block": det.block_id, "start": det.start, "end": det.end, "pieces": pieces,
-                        "glyphs": _glyphs(ir, pieces)},
-            "action": decision.action, "surface": det.text, "confidence": det.confidence,
-            "detector": det.detector, "status": decision.status, "reason": det.reason,
-        })
-        counts[decision.status] += 1
+        row = _occurrence_row(ir, vault, resolver, policy, det, doc["doc_id"])
+        rows.append(row)
+        counts[row["status"]] += 1
 
     if doc["format"] == "pdf":
         import pikepdf
@@ -179,12 +201,47 @@ def detect_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, 
     return dict(counts)
 
 
+def rescan_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, Any], policy: Policy) -> int:
+    """Add occurrences of values the vault or the rules now know, without re-running the LLM.
+
+    Used after a reviewer adds a missed span, splits an alias or creates a rule. Existing occurrences
+    and their review decisions are left as they are. Returns the number of new occurrences.
+    """
+    ir = EXTRACTORS[doc["format"]](ws.originals / doc["path"], doc["doc_id"])
+    existing = [o["locator"] for o in vault.occurrences(doc["doc_id"]) if "block" in o["locator"]]
+    rule_matcher = load_rules(vault)
+    matcher = _matcher(vault)
+    found: list[Detection] = []
+    allowed: dict[str, list[tuple[int, int]]] = {}
+    for block in ir.blocks:
+        text, _ = ir.block_text(block)
+        found += matcher.detect(block.id, text)
+        found += rule_matcher.detect(block.id, text)
+        allowed[block.id] = rule_matcher.allowed(block.id, text)
+    found = rules_mod.drop_allowed(merge.merge(found), allowed)
+    new = [d for d in found if not any(loc["block"] == d.block_id and loc["start"] < d.end and d.start < loc["end"]
+                                       for loc in existing)]
+    resolver = Resolver(vault)
+    rows = [_occurrence_row(ir, vault, resolver, policy, det, doc["doc_id"]) for det in new]
+    if rows:
+        vault.add_occurrences(doc["doc_id"], rows)
+        if doc["state"] == "verified":
+            vault.set_document_state(doc["doc_id"], "stale")
+    refresh_state(vault, doc["doc_id"])
+    return len(rows)
+
+
 def refresh_state(vault: Vault, doc_id: str) -> str:
     doc = vault.document(doc_id)
-    if doc is None or doc["state"] in ("verified",):
-        return doc["state"] if doc else "missing"
+    if doc is None:
+        return "missing"
     pending = vault.occurrences(doc_id, status="pending")
-    state = "needs_review" if pending else "approved"
+    if pending:
+        state = "needs_review"
+    elif doc["state"] in ("ingested", "detected", "needs_review"):
+        state = "approved"
+    else:  # approved, failed, stale and verified documents keep their state
+        return doc["state"]
     vault.set_document_state(doc_id, state)
     return state
 
@@ -326,7 +383,8 @@ def run_gates(vault: Vault, policy: Policy, doc: dict[str, Any], ir: DocumentIR,
     expected = {index[sid]: text for sid, text in new_text.items()}
     results = [
         verify.leak_scan(candidate, doc["format"], vault.private_aliases_with_types(), public),
-        verify.redetect(candidate, doc["format"], rendered, vault.original_tokens(), public, kept_types),
+        verify.redetect(candidate, doc["format"], rendered, vault.original_tokens(), public, kept_types,
+                        load_rules(vault).allowed_phrases),
         verify.structural_diff(ir, output_ir, expected),
     ]
     return {r.name: r.as_dict() for r in results}

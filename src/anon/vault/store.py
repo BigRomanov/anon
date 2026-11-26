@@ -15,7 +15,7 @@ from typing import Any, Self
 
 import sqlcipher3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -72,6 +72,8 @@ CREATE TABLE rules (
     pattern_kind TEXT NOT NULL,
     scope        TEXT NOT NULL,
     action       TEXT NOT NULL,
+    entity_type  TEXT,
+    role         TEXT,
     author       TEXT,
     created_at   TEXT NOT NULL
 );
@@ -102,6 +104,10 @@ MIGRATIONS = {
         "ALTER TABLE occurrences ADD COLUMN status TEXT NOT NULL DEFAULT 'auto'",
         "ALTER TABLE occurrences ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
         "CREATE INDEX occurrences_doc ON occurrences(doc_id)",
+    ],
+    2: [
+        "ALTER TABLE rules ADD COLUMN entity_type TEXT",
+        "ALTER TABLE rules ADD COLUMN role TEXT",
     ],
 }
 
@@ -230,6 +236,11 @@ class Vault:
                 (entity_id, surface, normalized, doc_id),
             )
 
+    def set_alias_normalized(self, entity_id: str, surface: str, normalized: str) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE aliases SET normalized = ? WHERE entity_id = ? AND surface = ?",
+                               (normalized, entity_id, surface))
+
     def find_entities_by_normalized(self, normalized: str) -> list[Entity]:
         rows = self._conn.execute(
             """SELECT DISTINCT e.id, e.type, e.role, e.is_public, e.status
@@ -289,6 +300,45 @@ class Vault:
             self._conn.execute("UPDATE entities SET type = ? WHERE id = ?", (type, entity_id))
         self.audit({"event": "entity_type", "entity_id": entity_id, "type": type})
 
+    def set_entity_role(self, entity_id: str, role: str | None) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE entities SET role = ? WHERE id = ?", (role, entity_id))
+        self.audit({"event": "entity_role", "entity_id": entity_id, "role": role})
+
+    def entities(self, status: str = "active") -> list[Entity]:
+        rows = self._conn.execute(
+            "SELECT id, type, role, is_public, status FROM entities WHERE status = ? ORDER BY created_at, id", (status,)
+        ).fetchall()
+        return [Entity(r[0], r[1], r[2], bool(r[3]), r[4]) for r in rows]
+
+    def split_alias(self, entity_id: str, surface: str) -> Entity:
+        """Move one alias, and the occurrences with that surface, to a new entity of the same type."""
+        source = self.get_entity(entity_id)
+        if source is None or surface not in self.aliases(entity_id):
+            raise VaultError("No such alias on this entity.")
+        if len(self.aliases(entity_id)) < 2:
+            raise VaultError("An entity with a single alias cannot be split.")
+        target = self.add_entity(source.type, role=source.role, is_public=source.is_public)
+        with self._conn:
+            self._conn.execute("UPDATE aliases SET entity_id = ? WHERE entity_id = ? AND surface = ?",
+                               (target.id, entity_id, surface))
+            self._conn.execute("UPDATE occurrences SET entity_id = ? WHERE entity_id = ? AND surface = ?",
+                               (target.id, entity_id, surface))
+            self._conn.execute("DELETE FROM fakes WHERE entity_id = ?", (entity_id,))
+        self.mark_stale([entity_id, target.id])
+        self.audit({"event": "alias_split", "source": entity_id, "target": target.id})
+        return target
+
+    def mark_stale(self, entity_ids: list[str]) -> None:
+        """Verified documents that contain any of these entities must be produced again."""
+        with self._conn:
+            for eid in entity_ids:
+                self._conn.execute(
+                    """UPDATE documents SET state = 'stale' WHERE state = 'verified' AND doc_id IN
+                       (SELECT doc_id FROM occurrences WHERE entity_id = ?)""",
+                    (eid,),
+                )
+
     def all_private_aliases(self) -> list[tuple[str, str]]:
         """(surface, normalized) of every alias of a non-public entity; used by the leak gate."""
         return self._conn.execute(
@@ -319,6 +369,11 @@ class Vault:
                 (entity_id, form, value),
             )
         self.audit({"event": "fake_set", "entity_id": entity_id, "form": form})
+
+    def clear_fakes(self, entity_id: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM fakes WHERE entity_id = ?", (entity_id,))
+        self.audit({"event": "fakes_cleared", "entity_id": entity_id})
 
     def fake_values(self) -> set[str]:
         return {r[0] for r in self._conn.execute("SELECT value FROM fakes").fetchall()}
@@ -352,6 +407,56 @@ class Vault:
                 "INSERT INTO tokens(kind, original_token, fake_token) VALUES (?, ?, ?)", (kind, original, fake)
             )
         self.audit({"event": "token_mapped", "kind": kind})
+
+    def override_token(self, kind: str, original: str, fake: str) -> None:
+        """Set a reviewer-chosen fake for a name token, replacing any generated one."""
+        if fake == original:
+            raise VaultError("A fake token must differ from the original.")
+        if fake in self.original_tokens():
+            raise VaultError("Fake token collides with a real name token of this client.")
+        owner = self._conn.execute(
+            "SELECT original_token FROM tokens WHERE kind = ? AND fake_token = ? AND original_token != ?",
+            (kind, fake, original),
+        ).fetchone()
+        if owner:
+            raise VaultError("Fake token is already used for another name.")
+        with self._conn:
+            self._conn.execute("INSERT OR REPLACE INTO tokens(kind, original_token, fake_token) VALUES (?, ?, ?)",
+                               (kind, original, fake))
+        self.audit({"event": "token_overridden", "kind": kind})
+
+    def delete_token(self, kind: str, original: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM tokens WHERE kind = ? AND original_token = ?", (kind, original))
+
+    def token_map(self) -> list[tuple[str, str, str]]:
+        return self._conn.execute("SELECT kind, original_token, fake_token FROM tokens").fetchall()
+
+    # -- rules -------------------------------------------------------------------------------
+
+    def add_rule(self, pattern: str, pattern_kind: str, action: str, entity_type: str | None = None,
+                 role: str | None = None) -> int:
+        with self._conn:
+            cur = self._conn.execute(
+                """INSERT INTO rules(pattern, pattern_kind, scope, action, entity_type, role, author, created_at)
+                   VALUES (?, ?, 'client', ?, ?, ?, ?, ?)""",
+                (pattern, pattern_kind, action, entity_type, role, self.actor, _now()),
+            )
+        self.audit({"event": "rule_added", "rule_id": cur.lastrowid, "action": action, "kind": pattern_kind})
+        return int(cur.lastrowid)  # type: ignore[arg-type]
+
+    def rules(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT id, pattern, pattern_kind, action, entity_type, role, author, created_at FROM rules ORDER BY id"
+        ).fetchall()
+        return [{"id": r[0], "pattern": r[1], "pattern_kind": r[2], "action": r[3], "entity_type": r[4],
+                 "role": r[5], "author": r[6], "created_at": r[7], "scope": "client"} for r in rows]
+
+    def delete_rule(self, rule_id: int) -> None:
+        with self._conn:
+            if self._conn.execute("DELETE FROM rules WHERE id = ?", (rule_id,)).rowcount == 0:
+                raise VaultError(f"No rule {rule_id}.")
+        self.audit({"event": "rule_deleted", "rule_id": rule_id})
 
     # -- documents ---------------------------------------------------------------------------
 
@@ -410,7 +515,28 @@ class Vault:
                      row["detector"], status, row["reason"]),
                 )
 
-    def occurrences(self, doc_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+    def add_occurrences(self, doc_id: str, rows: list[dict[str, Any]]) -> list[int]:
+        ids = []
+        with self._conn:
+            for row in rows:
+                cur = self._conn.execute(
+                    """INSERT INTO occurrences(entity_id, doc_id, locator, action, surface, confidence, detector,
+                       status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (row["entity_id"], doc_id, json.dumps(row["locator"], sort_keys=True), row["action"],
+                     row["surface"], row["confidence"], row["detector"], row["status"], row["reason"]),
+                )
+                ids.append(int(cur.lastrowid))  # type: ignore[arg-type]
+        return ids
+
+    def set_entity_occurrences(self, entity_id: str, status: str, action: str) -> None:
+        """One decision for every occurrence of an entity (signature rows keep their own action)."""
+        with self._conn:
+            self._conn.execute("UPDATE occurrences SET status = ?, action = ? WHERE entity_id = ?",
+                               (status, action, entity_id))
+        self.audit({"event": "review_entity", "entity_id": entity_id, "status": status, "action": action})
+
+    def occurrences(self, doc_id: str | None = None, status: str | None = None,
+                    entity_id: str | None = None) -> list[dict[str, Any]]:
         query = """SELECT o.id, o.entity_id, o.doc_id, o.locator, o.action, o.surface, o.confidence, o.detector,
                           o.status, o.reason, e.type FROM occurrences o JOIN entities e ON e.id = o.entity_id"""
         clauses, params = [], []
@@ -420,6 +546,9 @@ class Vault:
         if status is not None:
             clauses.append("o.status = ?")
             params.append(status)
+        if entity_id is not None:
+            clauses.append("o.entity_id = ?")
+            params.append(entity_id)
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
         rows = self._conn.execute(query + " ORDER BY o.id", params).fetchall()

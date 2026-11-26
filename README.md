@@ -25,11 +25,15 @@ uv run anon clients                             # list clients; * marks the acti
 uv run anon use acme-family-office              # switch the active client
 uv run anon ingest ~/Downloads/acme/*.pdf       # copy originals into the client workspace
 uv run anon detect                              # detect and resolve entities (needs OPENAI_API_KEY, or --no-llm)
-uv run anon review                              # list items that need a decision
-uv run anon review accept --all                 # or accept/reject individual ids
+uv run anon review                              # open the local review app (127.0.0.1)
+uv run anon review list                         # or review from the terminal
+uv run anon review accept --all                 # accept/reject by id or --entity; see `anon review --help`
+uv run anon rules list                          # client rules and the global public-entity list
 uv run anon apply                               # rewrite, verify, write passing files to output/
 uv run anon run                                 # detect + apply in one step
 cd tests && uv run python -m fixtures.synth /tmp/synthetic   # build synthetic sample documents
 ```
+
+The review app shows original values: open it in a browser profile without AI extensions.
 
 Develop and test only with synthetic documents. Never open real client files with AI tools.

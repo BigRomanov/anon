@@ -39,6 +39,10 @@ GP = "Meridian Capital Management LLC"
 ADMINISTRATOR = "Northbridge Fund Services"
 BANK = "First Harbor Bank, N.A."
 PUBLIC_VALUES = [FUND, GP, ADMINISTRATOR, BANK]
+# Review scenario: the classifier is unsure about the administrator's staff member (public), and misses
+# the first investor's beneficiary (private), which the reviewer has to add by hand.
+STAFF = "Dana Whitfield"
+BENEFICIARY = "Theo Marsh"
 
 
 @dataclass
@@ -153,6 +157,7 @@ def capital_call_pdf(investor: Investor, path: Path, call_number: int) -> None:
         f"    {investor.street}",
         f"    {investor.city_line}",
         f"Email: {investor.email}",
+        *([f"Beneficiary: {BENEFICIARY}"] if call_number == 1 else []),
         "",
         f"Fund: {FUND}",
         f"Investor ID: {investor.lp_id}",
@@ -177,6 +182,7 @@ def capital_call_pdf(investor: Investor, path: Path, call_number: int) -> None:
     y -= 30
     canvas.drawString(72, y, "Acknowledged by:")
     _signature(canvas, 170, y + 2, random.Random(investor.lp_id))
+    canvas.drawString(360, y, f"Prepared by: {STAFF}")
     canvas.line(165, y - 4, 330, y - 4)
     canvas.setFont("Vera", 8)
     canvas.drawString(165, y - 14, f"Signature - {investor.name}")
@@ -191,7 +197,7 @@ def holdings_xlsx(investors: list[Investor], path: Path) -> None:
     ws.append(["Investor", "Investing entity", "Account number", "Fund", "Commitment", "Called"])
     for inv in investors:
         ws.append([inv.name, inv.trust, int(inv.account.replace("-", "")), FUND, inv.commitment, inv.called])
-    ws["A2"].comment = Comment(f"Primary contact: {investors[0].email}", "Advisor")
+    ws["A2"].comment = Comment(f"Primary contact: {investors[0].email}; beneficiary {BENEFICIARY}", "Advisor")
     for row in range(2, len(investors) + 2):
         ws.cell(row=row, column=5).number_format = "#,##0"
         ws.cell(row=row, column=6).number_format = "#,##0"
@@ -220,7 +226,7 @@ def build(out_dir: Path) -> Manifest:
 
     for i, inv in enumerate(investors, start=1):
         name = f"capital_call_{i}.pdf"
-        capital_call_pdf(inv, out_dir / name, call_number=3)
+        capital_call_pdf(inv, out_dir / name, call_number=i)
         private = [inv.name, inv.trust, inv.street, inv.email, inv.lp_id, f"****{inv.account[-4:]}",
                    inv.trust_ein, inv.bank_account, inv.iban]
         manifest.add(name, private=private, public=[FUND, GP, ADMINISTRATOR, BANK, f"{inv.commitment:,.2f}"])
@@ -240,7 +246,8 @@ def build(out_dir: Path) -> Manifest:
         public=[FUND],
     )
 
-    payload = {"seed": SEED, "investors": [asdict(inv) for inv in investors], "files": manifest.files}
+    payload = {"seed": SEED, "investors": [asdict(inv) for inv in investors], "files": manifest.files,
+               "review": {"staff": STAFF, "missed": BENEFICIARY, "missed_in": ["capital_call_1.pdf", "holdings.xlsx"]}}
     (out_dir / "manifest.json").write_text(json.dumps(payload, indent=2))
     return manifest
 
