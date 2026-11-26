@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import importlib
 import re
+import string
+from collections.abc import Callable
 from functools import cache
 from typing import Protocol
 
@@ -15,6 +17,7 @@ from anon.fakes.identifiers import MAX_ATTEMPTS, FakeGenerationError
 from anon.fakes.seed import derive_rng
 
 GIVEN = "given"
+INITIAL = "initial"
 SURNAME = "surname"
 
 PUBLIC_EMAIL_DOMAINS = frozenset({
@@ -58,6 +61,8 @@ class NameMapper:
 
     def _candidates(self, kind: str, original: str) -> tuple[str, ...]:
         male, female, last = _name_lists(self.locale)
+        if kind == INITIAL:
+            return tuple(string.ascii_uppercase)
         if kind == SURNAME:
             return last
         title = original.title()
@@ -67,8 +72,11 @@ class NameMapper:
             return female
         return male + female
 
-    def map_token(self, kind: str, original: str) -> str:
-        """Return the fake for one name token, creating and storing it on first use."""
+    def map_token(self, kind: str, original: str, accept: Callable[[str], bool] | None = None) -> str:
+        """Return the fake for one name token, creating and storing it on first use.
+
+        ``accept`` (lower-case candidate -> bool) restricts new mappings, e.g. to glyphs a font has.
+        """
         key = original.lower()
         existing = self.store.get_token(kind, key)
         if existing is not None:
@@ -77,6 +85,8 @@ class NameMapper:
         for attempt in range(MAX_ATTEMPTS):
             candidate = derive_rng(self.secret, f"name:{kind}", key, attempt).choice(pool)
             fake_key = candidate.lower()
+            if accept is not None and not accept(fake_key):
+                continue
             if fake_key != key and not self.store.is_token_taken(kind, fake_key):
                 self.store.set_token(kind, key, fake_key)
                 return match_case(original, candidate)

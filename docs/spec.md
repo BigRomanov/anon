@@ -98,7 +98,7 @@ class Span(BaseModel):
 
 | Format | Extraction | Rewrite strategy | Fidelity notes |
 |---|---|---|---|
-| PDF (text, ~90%) | PyMuPDF span/char extraction | **Primary:** content-stream text substitution (rewrite string operands of `Tj`/`TJ`, keeping font, position, render mode). **Fallback:** true redaction (images/graphics untouched) + re-insert text with same font/size/baseline | Fake values generated within embedded subset glyph coverage and width-matched (§3.7). Text extraction order of output must match original |
+| PDF (text, ~90%) | Own content-stream interpreter on pikepdf (MPL-2.0) | **Primary:** content-stream text substitution (rewrite string operands of `Tj`/`TJ`, keeping font, position, render mode). **Fallback:** true redaction (images/graphics untouched) + re-insert text with same font/size/baseline | Fake values generated within embedded subset glyph coverage and width-matched (§3.7). Text extraction order of output must match original |
 | PDF (scanned, ~10%) | Local OCR (Tesseract / ocrmypdf), never sent as images | Inpaint region with sampled background, render fake text in a similar font with matched size/skew/blur/noise; replace any existing invisible OCR text layer too | Visually close, not pixel-exact |
 | XLSX | Direct OOXML parsing (sharedStrings, sheet XML, comments, headers/footers, docProps, pivot caches, defined names, sheet names) | **ZIP/XML-level surgery** — do NOT round-trip through openpyxl (it drops charts/images) | Preserve cell types: numeric account numbers stay numeric, leading zeros preserved |
 | CSV | stdlib `csv` with dialect sniffing | Byte-level span replacement | Encoding, quoting, line endings unchanged |
@@ -238,7 +238,7 @@ The global public-entity KB starts empty and is built incrementally from review 
 
 ## 7. Stack
 
-Python 3.12, uv · Pydantic · PyMuPDF (AGPL — confirm licensing; pikepdf for low-level stream work) ·
+Python 3.12, uv · Pydantic · pikepdf (MPL-2.0) for PDF parsing and rewriting, pypdfium2 for rendering (phase 4) ·
 ocrmypdf/Tesseract · lxml for OOXML · stdlib csv · Faker + custom generators · `openai` SDK ·
 SQLCipher/SQLAlchemy · Typer CLI · Streamlit review UI · pytest + image-diff for fidelity tests.
 

@@ -23,6 +23,12 @@ uv run pytest                                   # run the test suite (uses an in
 uv run anon init acme-family-office             # create a client workspace and encrypted vault
 uv run anon clients                             # list clients; * marks the active one
 uv run anon use acme-family-office              # switch the active client
+uv run anon ingest ~/Downloads/acme/*.pdf       # copy originals into the client workspace
+uv run anon detect                              # detect and resolve entities (needs OPENAI_API_KEY, or --no-llm)
+uv run anon review                              # list items that need a decision
+uv run anon review accept --all                 # or accept/reject individual ids
+uv run anon apply                               # rewrite, verify, write passing files to output/
+uv run anon run                                 # detect + apply in one step
 cd tests && uv run python -m fixtures.synth /tmp/synthetic   # build synthetic sample documents
 ```
 

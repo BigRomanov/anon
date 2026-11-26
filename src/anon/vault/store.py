@@ -15,7 +15,7 @@ from typing import Any, Self
 
 import sqlcipher3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -58,8 +58,14 @@ CREATE TABLE occurrences (
     entity_id TEXT NOT NULL REFERENCES entities(id),
     doc_id    TEXT NOT NULL REFERENCES documents(doc_id),
     locator   TEXT NOT NULL,
-    action    TEXT NOT NULL
+    action    TEXT NOT NULL,
+    surface    TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    detector   TEXT NOT NULL DEFAULT '',
+    status     TEXT NOT NULL DEFAULT 'auto',
+    reason     TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX occurrences_doc ON occurrences(doc_id);
 CREATE TABLE rules (
     id           INTEGER PRIMARY KEY,
     pattern      TEXT NOT NULL,
@@ -85,6 +91,19 @@ CREATE TABLE audit_log (
     change TEXT NOT NULL
 );
 """
+
+
+MIGRATIONS = {
+    # from version -> statements bringing the schema to version + 1
+    1: [
+        "ALTER TABLE occurrences ADD COLUMN surface TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE occurrences ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0",
+        "ALTER TABLE occurrences ADD COLUMN detector TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE occurrences ADD COLUMN status TEXT NOT NULL DEFAULT 'auto'",
+        "ALTER TABLE occurrences ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+        "CREATE INDEX occurrences_doc ON occurrences(doc_id)",
+    ],
+}
 
 
 class VaultError(Exception):
@@ -147,9 +166,16 @@ class Vault:
         except sqlcipher3.DatabaseError as exc:
             conn.close()
             raise VaultError(f"Cannot open vault at {path}: wrong key or corrupt file.") from exc
-        if version is None or int(version[0]) != SCHEMA_VERSION:
+        if version is None or int(version[0]) > SCHEMA_VERSION:
             conn.close()
             raise VaultError(f"Unsupported vault schema version {version}.")
+        current = int(version[0])
+        with conn:
+            while current < SCHEMA_VERSION:
+                for statement in MIGRATIONS[current]:
+                    conn.execute(statement)
+                current += 1
+                conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (str(current),))
         return cls(conn, actor=actor)
 
     def close(self) -> None:
@@ -219,6 +245,50 @@ class Vault:
         ).fetchall()
         return [r[0] for r in rows]
 
+    def private_aliases_with_types(self) -> list[tuple[str, str, str, str]]:
+        """(entity_id, type, surface, normalized) of every alias of an active private entity."""
+        return self._conn.execute(
+            """SELECT e.id, e.type, a.surface, a.normalized FROM aliases a JOIN entities e ON a.entity_id = e.id
+               WHERE e.is_public = 0 AND e.status = 'active'"""
+        ).fetchall()
+
+    def public_aliases(self) -> list[str]:
+        rows = self._conn.execute(
+            """SELECT a.surface FROM aliases a JOIN entities e ON a.entity_id = e.id
+               WHERE e.is_public = 1 AND e.status = 'active'"""
+        ).fetchall()
+        return [r[0] for r in rows]
+
+    def merge_entities(self, source_id: str, target_id: str) -> None:
+        """Fold ``source`` into ``target``: aliases and occurrences move, ``source`` is retired."""
+        with self._conn:
+            self._conn.execute(
+                """INSERT OR IGNORE INTO aliases(entity_id, surface, normalized, first_seen_doc)
+                   SELECT ?, surface, normalized, first_seen_doc FROM aliases WHERE entity_id = ?""",
+                (target_id, source_id),
+            )
+            self._conn.execute("DELETE FROM aliases WHERE entity_id = ?", (source_id,))
+            self._conn.execute("UPDATE occurrences SET entity_id = ? WHERE entity_id = ?", (target_id, source_id))
+            self._conn.execute("DELETE FROM fakes WHERE entity_id = ?", (source_id,))
+            self._conn.execute("UPDATE entities SET status = 'merged' WHERE id = ?", (source_id,))
+            # Outputs rendered with the old mapping must be produced again.
+            self._conn.execute(
+                """UPDATE documents SET state = 'stale' WHERE state = 'verified' AND doc_id IN
+                   (SELECT doc_id FROM occurrences WHERE entity_id = ?)""",
+                (target_id,),
+            )
+        self.audit({"event": "entities_merged", "source": source_id, "target": target_id})
+
+    def set_entity_public(self, entity_id: str, is_public: bool) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE entities SET is_public = ? WHERE id = ?", (int(is_public), entity_id))
+        self.audit({"event": "entity_public", "entity_id": entity_id, "is_public": is_public})
+
+    def set_entity_type(self, entity_id: str, type: str) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE entities SET type = ? WHERE id = ?", (type, entity_id))
+        self.audit({"event": "entity_type", "entity_id": entity_id, "type": type})
+
     def all_private_aliases(self) -> list[tuple[str, str]]:
         """(surface, normalized) of every alias of a non-public entity; used by the leak gate."""
         return self._conn.execute(
@@ -249,6 +319,12 @@ class Vault:
                 (entity_id, form, value),
             )
         self.audit({"event": "fake_set", "entity_id": entity_id, "form": form})
+
+    def fake_values(self) -> set[str]:
+        return {r[0] for r in self._conn.execute("SELECT value FROM fakes").fetchall()}
+
+    def original_tokens(self) -> list[str]:
+        return [r[0] for r in self._conn.execute("SELECT original_token FROM tokens").fetchall()]
 
     def is_fake_taken(self, value: str) -> bool:
         return self._conn.execute("SELECT 1 FROM fakes WHERE value = ? LIMIT 1", (value,)).fetchone() is not None
@@ -294,6 +370,72 @@ class Vault:
 
     def has_document_hash(self, sha256: str) -> bool:
         return self._conn.execute("SELECT 1 FROM documents WHERE sha256 = ?", (sha256,)).fetchone() is not None
+
+    def documents(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT doc_id, sha256, path, format, state, gates FROM documents ORDER BY ingested_at, doc_id"
+        ).fetchall()
+        return [{"doc_id": r[0], "sha256": r[1], "path": r[2], "format": r[3], "state": r[4],
+                 "gates": json.loads(r[5])} for r in rows]
+
+    def document(self, doc_id: str) -> dict[str, Any] | None:
+        return next((d for d in self.documents() if d["doc_id"] == doc_id), None)
+
+    def set_document_state(self, doc_id: str, state: str, gates: dict[str, Any] | None = None) -> None:
+        with self._conn:
+            if gates is None:
+                self._conn.execute("UPDATE documents SET state = ? WHERE doc_id = ?", (state, doc_id))
+            else:
+                self._conn.execute("UPDATE documents SET state = ?, gates = ? WHERE doc_id = ?",
+                                   (state, json.dumps(gates, sort_keys=True), doc_id))
+        self.audit({"event": "document_state", "doc_id": doc_id, "state": state})
+
+    # -- occurrences -------------------------------------------------------------------------
+
+    def replace_occurrences(self, doc_id: str, rows: list[dict[str, Any]]) -> None:
+        """Replace all occurrences of a document, keeping earlier review decisions for identical ones."""
+        previous = {
+            (r["entity_id"], json.dumps(r["locator"], sort_keys=True)): (r["status"], r["action"])
+            for r in self.occurrences(doc_id) if r["status"] in ("accepted", "rejected")
+        }
+        with self._conn:
+            self._conn.execute("DELETE FROM occurrences WHERE doc_id = ?", (doc_id,))
+            for row in rows:
+                locator = json.dumps(row["locator"], sort_keys=True)
+                status, action = previous.get((row["entity_id"], locator), (row["status"], row["action"]))
+                self._conn.execute(
+                    """INSERT INTO occurrences(entity_id, doc_id, locator, action, surface, confidence, detector,
+                       status, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (row["entity_id"], doc_id, locator, action, row["surface"], row["confidence"],
+                     row["detector"], status, row["reason"]),
+                )
+
+    def occurrences(self, doc_id: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+        query = """SELECT o.id, o.entity_id, o.doc_id, o.locator, o.action, o.surface, o.confidence, o.detector,
+                          o.status, o.reason, e.type FROM occurrences o JOIN entities e ON e.id = o.entity_id"""
+        clauses, params = [], []
+        if doc_id is not None:
+            clauses.append("o.doc_id = ?")
+            params.append(doc_id)
+        if status is not None:
+            clauses.append("o.status = ?")
+            params.append(status)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        rows = self._conn.execute(query + " ORDER BY o.id", params).fetchall()
+        return [{"id": r[0], "entity_id": r[1], "doc_id": r[2], "locator": json.loads(r[3]), "action": r[4],
+                 "surface": r[5], "confidence": r[6], "detector": r[7], "status": r[8], "reason": r[9],
+                 "type": r[10]} for r in rows]
+
+    def set_occurrence_status(self, occurrence_ids: list[int], status: str, action: str | None = None) -> None:
+        with self._conn:
+            for oid in occurrence_ids:
+                if action is None:
+                    self._conn.execute("UPDATE occurrences SET status = ? WHERE id = ?", (status, oid))
+                else:
+                    self._conn.execute("UPDATE occurrences SET status = ?, action = ? WHERE id = ?",
+                                       (status, action, oid))
+        self.audit({"event": "review", "occurrences": occurrence_ids, "status": status, "action": action})
 
     def document_states(self) -> dict[str, int]:
         rows = self._conn.execute("SELECT state, COUNT(*) FROM documents GROUP BY state").fetchall()

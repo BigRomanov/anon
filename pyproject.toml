@@ -10,7 +10,11 @@ requires-python = ">=3.12"
 dependencies = [
     "faker>=40.63.0",
     "keyring>=25.7.0",
+    "lxml>=6.1.3",
+    "openai>=3.60.0",
+    "pikepdf>=10.18.2",
     "pydantic>=2.14.4",
+    "pyyaml>=6.0.4",
     "sqlcipher3-wheels>=0.5.7",
     "typer>=0.29.2",
 ]
@@ -37,3 +41,6 @@ pythonpath = ["tests"]
 
 [tool.ruff]
 line-length = 120
+
+[tool.ruff.lint.isort]
+known-first-party = ["anon", "fixtures", "stub_llm", "conftest"]

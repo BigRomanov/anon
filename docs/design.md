@@ -179,7 +179,7 @@ The vault key and the per-client secret are stored in the macOS Keychain, not on
 
 ## 4. Data model
 
-Two structures carry the system: the Document IR, which says where text sits in a file, and the vault, which says what each private value maps to. Both are Pydantic models; the vault persists in encrypted SQLite (SQLCipher).
+Two structures carry the system (implemented in `src/anon/ir.py` and `src/anon/vault/store.py`): the Document IR, which says where text sits in a file, and the vault, which says what each private value maps to. Both are Pydantic models; the vault persists in encrypted SQLite (SQLCipher).
 
 ### 4.1 Document IR
 
@@ -361,7 +361,7 @@ Each rewriter edits the original file in place and changes nothing except the pl
 
 Used when substitution is not possible: each glyph positioned by its own operator, a fake that needs a missing glyph, or an unparseable stream.
 
-- PyMuPDF true redaction removes the original glyphs, set to leave images and vector graphics untouched.
+- The original show operator is removed from the content stream (true removal, not a cover-up box); images and vector graphics are untouched.
 - New text is inserted at the same baseline, size and colour, using the embedded font if it can be extracted, otherwise the closest bundled font.
 - Every fallback is listed in the document report and shown in review.
 
@@ -527,7 +527,7 @@ Each phase ends when its exit criterion passes on the synthetic fixtures. Real c
 
 ### 11.4 Decisions for the reviewer
 
-- [ ] PyMuPDF is AGPL. Acceptable for an internal-only tool, or switch the PDF layer to pikepdf plus custom rendering?
+- [x] PDF library: resolved by avoiding AGPL entirely. Parsing and rewriting use pikepdf (MPL-2.0) with our own content-stream interpreter; rendering for the visual diff will use pypdfium2 (Apache-2.0).
 - [ ] Are all developers on macOS? Keychain storage assumes so.
 - [ ] Review threshold of 0.90: accept as the starting value?
 - [ ] Dates of birth: shift within plus or minus 2 years, or keep year and change day and month?

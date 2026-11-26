@@ -8,8 +8,9 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from fixtures.synth import build
 from pypdf import PdfReader
+
+from fixtures.synth import build
 
 
 @pytest.fixture(scope="module")
