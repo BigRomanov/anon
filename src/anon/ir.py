@@ -18,6 +18,7 @@ class FontInfo(BaseModel):
     base_font: str                # e.g. AAAAAA+BitstreamVeraSans-Roman
     size: float
     glyphs: frozenset[str] = frozenset()   # characters the font can encode and render
+    widths: dict[str, float] = {}           # advance width of each of those characters, 1/1000 em
 
 
 class PdfLoc(BaseModel):

@@ -29,6 +29,7 @@ uv run anon review                              # open the local review app (127
 uv run anon review list                         # or review from the terminal
 uv run anon review accept --all                 # accept/reject by id or --entity; see `anon review --help`
 uv run anon rules list                          # client rules and the global public-entity list
+uv run anon review override <doc> visual_diff   # accept a reviewed visual difference for this exact output
 uv run anon apply                               # rewrite, verify, write passing files to output/
 uv run anon run                                 # detect + apply in one step
 cd tests && uv run python -m fixtures.synth /tmp/synthetic   # build synthetic sample documents

@@ -181,9 +181,25 @@ def failed_page(ws: workspace.ClientWorkspace, vault: Vault, service: review.Rev
         with st.container(border=True):
             st.markdown(f"**{doc['path']}**")
             for name, gate in doc["gates"].items():
-                if not gate["passed"]:
-                    st.markdown(f"- {name}: " + "; ".join(gate["problems"]))
-    st.info("Fix the cause (add the missed value, change a type, or add an allow rule), then apply again.")
+                if gate["passed"]:
+                    continue
+                st.markdown(f"- {name}: " + "; ".join(gate["problems"]))
+                candidate = service.candidate_path(doc)
+                if name == "visual_diff" and candidate is not None:
+                    for page_key, region in gate.get("regions", {}).items():
+                        page = int(page_key)
+                        st.image(review.diff_crop(service.original_path(doc["doc_id"]), candidate, page, region,
+                                                  gate.get("dpi", 150)),
+                                 caption=f"page {page + 1}: original (left), output with changes in red (right)")
+                        if st.button(f"Accept page {page + 1} as it is", key=f"ov-{doc['doc_id']}-{page}"):
+                            act(lambda d=doc, pg=page: service.override_gate(d["doc_id"], "visual_diff", pg + 1)
+                                and apply_ready(ws, vault, service), "Override recorded.")
+                elif name == "structural_diff":
+                    if st.button("Accept structure as it is", key=f"ov-{doc['doc_id']}-structure"):
+                        act(lambda d=doc: service.override_gate(d["doc_id"], "structural_diff")
+                            and apply_ready(ws, vault, service), "Override recorded.")
+    st.info("Fix the cause (edit the fake, add the missed value, change a type, or add an allow rule) and apply "
+            "again, or accept a visual or structural difference for this exact output. The leak scan has no override.")
     if st.button("Apply again", type="primary"):
         act(lambda: apply_ready(ws, vault, service), "Applied.")
 

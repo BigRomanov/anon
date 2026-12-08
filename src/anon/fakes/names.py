@@ -45,6 +45,9 @@ def match_case(template: str, word: str) -> str:
     return word
 
 
+SCORE_POOL = 40   # candidates compared when choosing a fake by width
+
+
 class TokenStore(Protocol):
     """Persistence for the token map; implemented by :class:`anon.vault.Vault`."""
 
@@ -72,25 +75,34 @@ class NameMapper:
             return female
         return male + female
 
-    def map_token(self, kind: str, original: str, accept: Callable[[str], bool] | None = None) -> str:
+    def map_token(self, kind: str, original: str, accept: Callable[[str], bool] | None = None,
+                  score: Callable[[str], float] | None = None) -> str:
         """Return the fake for one name token, creating and storing it on first use.
 
         ``accept`` (lower-case candidate -> bool) restricts new mappings, e.g. to glyphs a font has.
+        ``score`` (lower-case candidate -> float, lower is better) picks among the first acceptable
+        candidates, e.g. the one closest in printed width to the original.
         """
         key = original.lower()
         existing = self.store.get_token(kind, key)
         if existing is not None:
             return match_case(original, existing)
         pool = self._candidates(kind, original)
+        options: list[str] = []
         for attempt in range(MAX_ATTEMPTS):
             candidate = derive_rng(self.secret, f"name:{kind}", key, attempt).choice(pool)
             fake_key = candidate.lower()
-            if accept is not None and not accept(fake_key):
+            if fake_key in options or (accept is not None and not accept(fake_key)):
                 continue
             if fake_key != key and not self.store.is_token_taken(kind, fake_key):
-                self.store.set_token(kind, key, fake_key)
-                return match_case(original, candidate)
-        raise FakeGenerationError(f"No free {kind} token after {MAX_ATTEMPTS} attempts.")
+                options.append(fake_key)
+                if score is None or len(options) >= SCORE_POOL:
+                    break
+        if not options:
+            raise FakeGenerationError(f"No free {kind} token after {MAX_ATTEMPTS} attempts.")
+        best = min(options, key=score) if score is not None else options[0]
+        self.store.set_token(kind, key, best)
+        return match_case(original, best)
 
     def map_given(self, original: str) -> str:
         return self.map_token(GIVEN, original)

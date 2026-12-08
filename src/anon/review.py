@@ -147,7 +147,7 @@ class ReviewService:
         occ = group.occurrences[0]
         store = _PreviewStore(self.vault)
         factory = FakeFactory(store, self.secret)
-        glyphs = pipeline._entity_glyphsets(self.vault).get(group.entity.id) or [None]
+        glyphs = pipeline.entity_fonts(self.vault).get(group.entity.id) or [None]
         try:
             return factory.render(group.entity.id, group.entity.type, occ["surface"], glyphs), None
         except (RenderError, FakeGenerationError) as exc:
@@ -155,6 +155,33 @@ class ReviewService:
 
     def failed_documents(self) -> list[dict[str, Any]]:
         return [d for d in self.vault.documents() if d["state"] == "failed"]
+
+    def override_gate(self, doc_id: str, gate: str, page: int | None = None) -> str:
+        """Accept a failed visual or structural check for the current candidate file only.
+
+        Pages are 1-based for people; stored 0-based. If the map changes, the candidate changes and the
+        override no longer applies. The leak scan and re-detection cannot be overridden here.
+        """
+        doc = self.vault.document(doc_id) or next((d for d in self.vault.documents() if d["path"] == doc_id), None)
+        if doc is None:
+            raise ReviewError(f"Unknown document {doc_id}.")
+        if gate not in pipeline.OVERRIDABLE_GATES:
+            raise ReviewError(f"Only {', '.join(pipeline.OVERRIDABLE_GATES)} can be overridden.")
+        result = doc["gates"].get(gate)
+        if doc["state"] != "failed" or not result or result["passed"]:
+            raise ReviewError(f"{doc['path']} has no failed {gate} to override.")
+        failing = result.get("pages", [])
+        if page is not None and page - 1 not in failing:
+            raise ReviewError(f"Page {page} did not fail {gate}.")
+        targets = [page - 1] if page is not None else (failing if gate == "visual_diff" else [None])
+        for target in targets:
+            self.vault.add_gate_override(doc["doc_id"], gate, target, result["candidate"])
+        return f"Override recorded for {doc['path']} ({gate}); run `anon apply` to write it to output/."
+
+    def candidate_path(self, doc: dict[str, Any]) -> Path | None:
+        folder = self.ws.work / doc["doc_id"]
+        files = sorted(folder.glob(f"*{Path(doc['path']).suffix}")) if folder.exists() else []
+        return files[0] if files else None
 
     # -- decisions -----------------------------------------------------------------------------
 
@@ -261,7 +288,7 @@ class ReviewService:
     def _render_check(self, entity: Entity) -> None:
         """Render every occurrence of the entity with the current map; raise if any does not fit."""
         factory = FakeFactory(_PreviewStore(self.vault), self.secret)
-        glyphs = pipeline._entity_glyphsets(self.vault).get(entity.id) or [None]
+        glyphs = pipeline.entity_fonts(self.vault).get(entity.id) or [None]
         for surface in {o["surface"] for o in self.vault.occurrences(entity_id=entity.id) if o["surface"]}:
             factory.render(entity.id, entity.type, surface, glyphs)
 
@@ -499,25 +526,46 @@ def _grid(ir: DocumentIR, span: Any, ctx: Context, rows: int = 2, cols: int = 3)
     ctx.highlight = (r0 - row_range.start, c0 - col_range.start)
 
 
+def _outlined(image: Any, box: tuple[int, int, int, int], margin_px: int) -> Any:
+    from PIL import ImageDraw
+
+    ImageDraw.Draw(image).rectangle([box[0] - 3, box[1] - 3, box[2] + 3, box[3] + 3], outline=(220, 30, 30), width=3)
+    crop = (max(0, box[0] - margin_px), max(0, box[1] - margin_px),
+            min(image.width, box[2] + margin_px), min(image.height, box[3] + margin_px))
+    return image.crop(crop)
+
+
 def page_crop(pdf_path: Path, page: int, bbox: tuple[float, float, float, float] | None, scale: float = 2.0,
               margin: float = 90.0) -> Any:
     """PIL image of the page region around ``bbox`` with the box outlined (the whole page if no box)."""
-    import pypdfium2 as pdfium
-    from PIL import ImageDraw
+    from PIL import Image
 
-    pdf = pdfium.PdfDocument(str(pdf_path))
-    try:
-        p = pdf[page]
-        width, height = p.get_size()
-        left, bottom = p.get_mediabox()[:2]
-        image = p.render(scale=scale).to_pil().convert("RGB")
-    finally:
-        pdf.close()
+    from anon import render
+
+    pixels, pixmap = render.render_page(pdf_path, page, dpi=72 * scale)
+    image = Image.fromarray(pixels)
     if bbox is None:
         return image
-    x0, y0, x1, y1 = bbox
-    box = ((x0 - left) * scale, (height - (y1 - bottom)) * scale, (x1 - left) * scale, (height - (y0 - bottom)) * scale)
-    ImageDraw.Draw(image).rectangle([box[0] - 3, box[1] - 3, box[2] + 3, box[3] + 3], outline=(220, 30, 30), width=3)
-    crop = (max(0, box[0] - margin * scale), max(0, box[1] - margin * scale),
-            min(width * scale, box[2] + margin * scale), min(height * scale, box[3] + margin * scale))
-    return image.crop(tuple(int(v) for v in crop))
+    return _outlined(image, pixmap.rect(bbox), int(margin * scale))
+
+
+def diff_crop(original: Path, candidate: Path, page: int, region: list[int], dpi: float, margin_px: int = 120) -> Any:
+    """Original and candidate side by side around a visual-diff region, changed pixels in red."""
+    from PIL import Image
+
+    from anon import render
+
+    a, _ = render.render_page(original, page, dpi)
+    b, _ = render.render_page(candidate, page, dpi)
+    marked = b.copy()
+    if a.shape == b.shape:
+        from anon.verify import changed_pixels
+
+        marked[changed_pixels(a, b)] = (220, 30, 30)
+    box = (region[0], region[1], region[2], region[3])
+    left = _outlined(Image.fromarray(a), box, margin_px)
+    right = _outlined(Image.fromarray(marked), box, margin_px)
+    out = Image.new("RGB", (left.width + right.width + 10, max(left.height, right.height)), "white")
+    out.paste(left, (0, 0))
+    out.paste(right, (left.width + 10, 0))
+    return out

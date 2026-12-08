@@ -7,8 +7,9 @@ of the embedded font at every occurrence, so generation filters candidates by th
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
+from typing import Any
 
 from faker import Faker
 
@@ -29,7 +30,10 @@ from anon.fakes.names import GIVEN, INITIAL, PUBLIC_EMAIL_DOMAINS, SURNAME, Name
 from anon.fakes.seed import derive_rng
 from anon.resolve import normalize
 
-GlyphSets = list[frozenset[str] | None]   # one entry per occurrence; None = any character
+# One entry per occurrence: the characters its font can draw (with their widths, 1/1000 em, when known),
+# or None when any character will do (spreadsheets, CSV).
+GlyphSets = list[Mapping[str, float] | frozenset[str] | None]
+ADDRESS_POOL = 25
 
 ENTITY_GENERIC_WORDS = {
     "family", "trust", "revocable", "irrevocable", "living", "dynasty", "llc", "l.l.c.", "lp", "l.p.", "llp",
@@ -46,7 +50,22 @@ class RenderError(Exception):
     pass
 
 
-def fits(text: str, glyphsets: Iterable[frozenset[str] | None]) -> bool:
+def text_width(text: str, font: Mapping[str, float]) -> float:
+    default = sum(font.values()) / len(font) if font else 500.0
+    return sum(font.get(ch, font.get(" ", default) if ch.isspace() else default) for ch in text)
+
+
+def width_score(original: str, glyphsets: GlyphSets) -> Callable[[str], float] | None:
+    """Worst relative width difference over every font the value is drawn in (design 6.4)."""
+    fonts = [g for g in glyphsets if isinstance(g, Mapping) and g]
+    if not fonts:
+        return None
+    unique = list({tuple(sorted(f.items())): f for f in fonts}.values())
+    targets = [(f, text_width(original, f) or 1.0) for f in unique]
+    return lambda candidate: max(abs(text_width(candidate, f) - t) / t for f, t in targets)
+
+
+def fits(text: str, glyphsets: Iterable[Mapping[str, float] | frozenset[str] | None]) -> bool:
     return all(g is None or all(ch in g or ch.isspace() and " " in g for ch in text) for g in glyphsets)
 
 
@@ -71,8 +90,12 @@ class FakeFactory:
 
     # -- token helpers ---------------------------------------------------------------------------
 
-    def _token_accept(self, templates: list[tuple[str, frozenset[str] | None]]) -> Callable[[str], bool]:
+    def _token_accept(self, templates: list[tuple[str, Any]]) -> Callable[[str], bool]:
         return lambda cand: all(fits(match_case(t, cand), [g]) for t, g in templates)
+
+    def _token_score(self, word: str, glyphsets: GlyphSets) -> Callable[[str], float] | None:
+        score = width_score(word, glyphsets)
+        return None if score is None else (lambda cand: score(match_case(word, cand)))
 
     def _person_tokens(self, surface: str) -> list[tuple[str, str]]:
         """(word, kind) for each name word of a person surface."""
@@ -108,7 +131,8 @@ class FakeFactory:
         mapping = {}
         for word, kind in tokens:
             accept = self._token_accept([(word, g) for g in glyphsets])
-            mapping[(word, kind)] = self.names.map_token(kind, word, accept)
+            score = self._token_score(word, glyphsets) if kind != INITIAL else None
+            mapping[(word, kind)] = self.names.map_token(kind, word, accept, score)
         return mapping
 
     def _render_tokens(self, surface: str, tokens: list[tuple[str, str]], glyphsets: GlyphSets) -> str:
@@ -204,7 +228,8 @@ class FakeFactory:
                 if is_initial_surname:
                     out.append(self.names.map_token(INITIAL, low[0]).lower() + self.names.map_token(SURNAME, low[1:]))
                     continue
-                out.append(self.names.map_token(kind, part, self._token_accept([(part, g) for g in glyphsets])))
+                out.append(self.names.map_token(kind, part, self._token_accept([(part, g) for g in glyphsets]),
+                                                self._token_score(part, glyphsets)))
             else:
                 out.append(randomize_pattern(part, derive_rng(self.secret, "email_part", low)))
         if domain.lower() not in PUBLIC_EMAIL_DOMAINS:
@@ -217,6 +242,8 @@ class FakeFactory:
         existing = self.vault.get_fake(entity_id)
         if existing is None:
             faker = Faker(self.locale)
+            score = width_score(surface, glyphsets)
+            options: list[str] = []
             for attempt in range(MAX_ATTEMPTS):
                 faker.seed_instance(derive_rng(self.secret, "address", normalize("address", surface), attempt)
                                     .getrandbits(64))
@@ -225,11 +252,14 @@ class FakeFactory:
                 else:
                     candidate = faker.street_address()
                 candidate = match_case(surface, candidate) if surface.isupper() else candidate
-                if fits(candidate, glyphsets) and not self.vault.is_fake_taken(candidate):
-                    existing = candidate
-                    break
-            else:
+                if fits(candidate, glyphsets) and not self.vault.is_fake_taken(candidate) \
+                        and candidate not in options:
+                    options.append(candidate)
+                    if score is None or len(options) >= ADDRESS_POOL:
+                        break
+            if not options:
                 raise FakeGenerationError(f"No address fake fits for {entity_id}")
+            existing = min(options, key=score) if score is not None else options[0]
             self.vault.set_fake(entity_id, existing)
         return existing.upper() if surface.isupper() else existing
 

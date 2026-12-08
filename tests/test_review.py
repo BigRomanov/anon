@@ -50,7 +50,9 @@ def apply_all(service: review.ReviewService, vault: Vault) -> dict[str, bool]:
 
 
 def text_of(path: Path) -> str:
-    return verify.readable_layers(path, pipeline.FORMATS[path.suffix])
+    ir = verify.extract(path, pipeline.FORMATS[path.suffix])
+    blocks = "\n".join(ir.block_text(b)[0] for b in ir.blocks)
+    return blocks + "\n" + verify.readable_layers(path, pipeline.FORMATS[path.suffix])
 
 
 def group_for(service: review.ReviewService, surface: str) -> review.Group:
@@ -329,9 +331,11 @@ def test_vault_migrates_from_v2(tmp_path: Path, secret) -> None:
     vault = Vault.create(path, keys.vault_key("mig"), "mig")
     vault._conn.execute("ALTER TABLE rules DROP COLUMN entity_type")
     vault._conn.execute("ALTER TABLE rules DROP COLUMN role")
+    vault._conn.execute("DROP TABLE gate_overrides")
     vault._conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
     vault._conn.commit()
     vault.close()
     with Vault.open(path, keys.vault_key("mig")) as vault:
         rule_id = vault.add_rule("Acme Holdings", "exact", "private", "investing_entity", None)
-        assert vault.rules()[0]["id"] == rule_id and vault.meta("schema_version") == "3"
+        assert vault.rules()[0]["id"] == rule_id and vault.meta("schema_version") == "4"
+        assert vault.gate_overrides("doc_x", "sha") == {}

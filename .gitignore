@@ -21,3 +21,4 @@ reports/
 
 # Synthetic fixtures are generated, not committed
 synthetic/
+.claude/settings.local.json

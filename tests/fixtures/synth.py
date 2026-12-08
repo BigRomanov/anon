@@ -150,6 +150,14 @@ def capital_call_pdf(investor: Investor, path: Path, call_number: int) -> None:
 
     canvas.setFont("VeraBd", 12)
     canvas.drawString(72, height - 130, f"Capital Call Notice No. {call_number}")
+    salutation = canvas.beginText(72, height - 145)     # one text object, three runs on the same line
+    salutation.setFont("Vera", 10)
+    salutation.textOut("Dear ")
+    salutation.setFont("VeraBd", 10)
+    salutation.textOut(investor.name)
+    salutation.setFont("Vera", 10)
+    salutation.textOut(", please fund your share of this call by 15 April 2026.")
+    canvas.drawText(salutation)
     canvas.setFont("Vera", 10)
     lines = [
         f"To: {investor.name}",

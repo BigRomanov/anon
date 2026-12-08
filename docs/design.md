@@ -78,6 +78,7 @@ Every operation runs against exactly one client vault, created with `anon init <
 | `anon review merge <source> <target>` / `split <entity> <alias>` | Join entities, or separate a wrongly merged alias |
 | `anon review fake <entity> <value>` | Set a fake by hand, checked for format, checksum, collisions and font fit |
 | `anon review add <text> --type T` | Add a missed value; every occurrence in the client's documents is found |
+| `anon review override <doc> visual_diff\|structural_diff [--page N]` | Accept a failed visual or structural check for this exact output |
 | `anon rules list\|add\|remove` | Client rules and the global public-entity list |
 | `anon apply [docs]` | Rewrite, verify, write to output |
 | `anon run [docs]` | Detect and apply in one step |
@@ -338,14 +339,15 @@ A fake is generated once per entity, stored in the vault, and reused everywhere.
 
 This is what keeps PDF replicas visually identical.
 
-1. Generate 50 to 200 candidates from the seed.
-2. Drop any candidate that uses a character missing from the embedded font subset.
-3. Measure each survivor's advance width with the font's own metrics.
-4. Pick the candidate closest to the original's width; target within 3%.
-5. Absorb the remaining difference with character spacing (`Tc`), at most 0.3 pt per character, or with horizontal scaling (`Tz`) between 97% and 103%.
-6. If nothing fits, flag the span for review with the best candidate.
+1. Find which characters the embedded font can really draw. The ToUnicode map is not enough: many producers map all of ASCII but embed only the glyphs they used. The TrueType or CFF program is read with fontTools, and a code counts only if its glyph exists and has an outline.
+2. Generate up to 40 candidates from the seed that use only drawable characters and are free in the vault.
+3. Measure each candidate with the font's own widths, in every font the value appears in (a name set in bold in one place and regular in another).
+4. Pick the candidate with the smallest worst-case width difference. On the synthetic set this is typically under 1 %.
+5. Absorb the remaining difference with horizontal scaling (`Tz`, 97 % to 103 %), then character spacing (`Tc`, at most 0.3 pt per character).
+6. Anything left over is put back with a kerning adjustment after the fake, so text after it on the same line stays exactly where it was. If the fake is wider than its box and the extra ink touches other text, the visual diff gate catches it.
+7. If no candidate can be drawn with the subset at all, the fake is chosen for the fallback font instead (7.2).
 
-The chosen name becomes the entity's fake everywhere, so fitting runs on the first and tightest occurrence. Later occurrences in other fonts reuse it and use spacing adjustments only.
+The chosen name becomes the entity's fake everywhere; tokens are fitted when first mapped, against every occurrence known by then.
 
 ### 6.5 Collision rules
 
@@ -359,19 +361,22 @@ Each rewriter edits the original file in place and changes nothing except the pl
 
 ### 7.1 Text PDF: content-stream substitution (primary)
 
-- Locate the `Tj` or `TJ` operator that draws the span, through the `PdfLoc` from extraction.
-- Encode the fake text with the font's own encoding. For simple fonts that is the byte encoding; for Type0/CID fonts the reverse of the ToUnicode map. Because fakes use only glyphs already in the subset (6.4), every character has a code.
-- Replace the string operand and add the `Tc` or `Tz` adjustment from fitting, scoped to that operator and reset after it.
-- Font, position, colour, render mode and the ToUnicode map stay untouched, so the page renders and extracts exactly as before, with the new characters.
-- Handles text inside Form XObjects, and spans split across several operators in one `TJ` array.
+- Locate the `Tj`, `TJ`, `'` or `"` operator that draws the span, through the `PdfLoc` from extraction. The interpreter tracks the full text state (font, `Tc`, `Tw`, `Tz`, `TL`, `Ts`, text and graphics matrices), including the state a Form XObject inherits from where it is drawn.
+- Split the operator into segments. Unchanged text keeps its original bytes, kerning and spacing, so it renders exactly as before. Each replaced range becomes its own `TJ`, encoded with the font's own codes (the reverse of the ToUnicode map), fitted as in 6.4, followed by the compensating kerning number. `Tz` and `Tc` are set just for that segment and restored after it.
+- `'` and `"` are rewritten as their equivalent `T*` (and `Tw`/`Tc`) followed by the segments.
+- Font, position, colour, render mode and the ToUnicode map stay untouched, so the page extracts as before, with the new characters.
+- Works for text inside Form XObjects, under rotated or scaled matrices, and on rotated pages.
+- The output is saved with a deterministic `/ID`, so the same original and map always give the same bytes. Overrides rely on this.
 
-### 7.2 Text PDF: redact and overlay (fallback)
+### 7.2 Text PDF: fallback font
 
-Used when substitution is not possible: each glyph positioned by its own operator, a fake that needs a missing glyph, or an unparseable stream.
+Used when the embedded subset cannot draw any acceptable fake.
 
-- The original show operator is removed from the content stream (true removal, not a cover-up box); images and vector graphics are untouched.
-- New text is inserted at the same baseline, size and colour, using the embedded font if it can be extracted, otherwise the closest bundled font.
-- Every fallback is listed in the document report and shown in review.
+- The fake is chosen against the metrics of a standard PDF font (Helvetica, Times or Courier, matched to the original's family and weight), so no font program needs embedding.
+- Inside the same text object the segment switches to that font (`Tf`), draws the fitted fake, and switches back. Baseline, size, colour and render mode are unchanged.
+- The font is added to the page or form resources with its `/Widths`.
+- Every fallback is listed in the document report.
+- Characters outside Windows-1252 cannot use the fallback; the document fails with the reason and goes to review.
 
 ### 7.3 Other PDF layers
 
@@ -449,7 +454,7 @@ A local Streamlit app shows every item the pipeline is not sure about, in contex
 | Merge / split | join two entities or separate a wrongly merged alias; split-off occurrences return to review |
 | Edit fake | set the fake value by hand; it is checked for format, checksum, collisions and fit |
 | Add missed span | type the text the detectors missed; every occurrence in the client's corpus is found and replaced |
-| Draw removal region | mark a signature or stamp area by hand (phase 4, with the overlay fallback) |
+| Draw removal region | mark a signature or stamp area by hand (not built yet: planned with the scanned-PDF fill in phase 5) |
 | Make rule | turn the decision into a client rule, or a global rule for public entities |
 
 Decisions are per entity. An entity that still has a pending occurrence keeps every new occurrence pending
@@ -480,12 +485,18 @@ A file reaches `output/` only if it passes all four gates; otherwise it stays in
 | --- | --- | --- | --- |
 | 1. Leak scan | search every layer of the output (text, OCR layer, metadata, annotations, forms, attachments, file name, raw bytes of decompressed streams) for every private alias in the client vault, in original and normalized forms | zero hits | none |
 | 2. Re-detection | run regex detectors and the LLM classifier on the output | every private-looking span is a known fake | reviewer, per span |
-| 3. Visual diff | render original and output pages at 150 dpi | pixels outside replaced boxes identical; replaced text stays inside its box plus 1 pt | reviewer, per page |
+| 3. Visual diff | render original and output pages at 150 dpi with pdfium | no changed pixels outside the replaced regions (plus 1 pt) and removed signatures (plus 2 pt) | reviewer, per page, for this exact output |
 | 4. Structural diff | compare page count, extracted text order, sheet structure, cell types | identical except for replaced values | reviewer, per document |
 
 Gate 1 also searches for digits-only forms of account numbers and for name tokens on their own, so "Smith" left inside a sentence is caught even when "John Smith" was replaced. A token hit inside a span kept as public ("Smith Capital Partners IV") is allowed.
 
-Each document gets a JSON and HTML report in `reports/`: what was replaced, kept and removed, who reviewed what, and each gate's result.
+A pixel counts as changed only if it differs by more than 96 (of 255) from every pixel within one pixel of it in the other render. Renderers place glyph origins on a sub-pixel grid, so a value that summed in a different order can shift a glyph's anti-aliasing by a fraction of a pixel; that noise stays below about 70. New or missing ink, or anything moved by more than 0.5 pt, is far above it.
+
+A reviewer override is stored with the SHA-256 of the failed output file. If the map changes, the output changes and the override no longer applies.
+
+Each document gets a JSON report in `reports/<doc_id>.json`: counts of replaced, kept and removed occurrences, the replaced entities with their fakes (never original values), how many items a reviewer decided, the fitting summary (regions, how many were scaled, fallbacks, overflows) and each gate's result.
+
+Known renderer difference: pdfium does not carry `Tz` from the page into a Form XObject, while the PDF specification and other viewers do. The rewriter follows the specification, so a form that inherits a non-default `Tz` can fail the visual diff and go to a reviewer.
 
 ## 10. Security and OpenAI usage
 

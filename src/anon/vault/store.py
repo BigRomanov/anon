@@ -7,6 +7,7 @@ re-identification key and must never be opened by AI tools or copied into a repo
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ from typing import Any, Self
 
 import sqlcipher3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE meta (
@@ -86,6 +87,15 @@ CREATE TABLE documents (
     gates       TEXT NOT NULL DEFAULT '{}',
     ingested_at TEXT NOT NULL
 );
+CREATE TABLE gate_overrides (
+    id          INTEGER PRIMARY KEY,
+    doc_id      TEXT NOT NULL REFERENCES documents(doc_id),
+    gate        TEXT NOT NULL,
+    page        INTEGER,
+    output_sha  TEXT NOT NULL,
+    author      TEXT,
+    created_at  TEXT NOT NULL
+);
 CREATE TABLE audit_log (
     id     INTEGER PRIMARY KEY,
     ts     TEXT NOT NULL,
@@ -108,6 +118,10 @@ MIGRATIONS = {
     2: [
         "ALTER TABLE rules ADD COLUMN entity_type TEXT",
         "ALTER TABLE rules ADD COLUMN role TEXT",
+    ],
+    3: [
+        """CREATE TABLE IF NOT EXISTS gate_overrides (id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES documents(doc_id),
+           gate TEXT NOT NULL, page INTEGER, output_sha TEXT NOT NULL, author TEXT, created_at TEXT NOT NULL)""",
     ],
 }
 
@@ -307,7 +321,7 @@ class Vault:
 
     def entities(self, status: str = "active") -> list[Entity]:
         rows = self._conn.execute(
-            "SELECT id, type, role, is_public, status FROM entities WHERE status = ? ORDER BY created_at, id", (status,)
+            "SELECT id, type, role, is_public, status FROM entities WHERE status = ? ORDER BY rowid", (status,)
         ).fetchall()
         return [Entity(r[0], r[1], r[2], bool(r[3]), r[4]) for r in rows]
 
@@ -396,10 +410,23 @@ class Vault:
         return row[0] if row else None
 
     def is_token_taken(self, kind: str, fake: str) -> bool:
-        return self._conn.execute(
+        """A fake token is unusable if it is already a fake or an original of its kind, or a word of any
+        known alias. The last check matters because tokens are mapped lazily: "Williamson" may be mapped
+        before "Shepherd" is, and must not get "Shepherd" when a real "Shepherd Family Trust" exists."""
+        if self._conn.execute(
             "SELECT 1 FROM tokens WHERE kind = ? AND (fake_token = ? OR original_token = ?) LIMIT 1",
             (kind, fake, fake),
-        ).fetchone() is not None
+        ).fetchone() is not None:
+            return True
+        return self._is_alias_word(fake)
+
+    def _is_alias_word(self, word: str) -> bool:
+        word = word.lower()
+        word_re = re.compile(rf"(?<![^\W\d_]){re.escape(word)}(?![^\W\d_])")
+        rows = self._conn.execute(
+            "SELECT surface FROM aliases WHERE instr(lower(surface), ?) > 0", (word,)
+        ).fetchall()
+        return any(word_re.search(r[0].lower()) for r in rows)
 
     def set_token(self, kind: str, original: str, fake: str) -> None:
         with self._conn:
@@ -458,6 +485,26 @@ class Vault:
                 raise VaultError(f"No rule {rule_id}.")
         self.audit({"event": "rule_deleted", "rule_id": rule_id})
 
+    # -- gate overrides ----------------------------------------------------------------------
+
+    def add_gate_override(self, doc_id: str, gate: str, page: int | None, output_sha: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO gate_overrides(doc_id, gate, page, output_sha, author, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (doc_id, gate, page, output_sha, self.actor, _now()),
+            )
+        self.audit({"event": "gate_override", "doc_id": doc_id, "gate": gate, "page": page})
+
+    def gate_overrides(self, doc_id: str, output_sha: str) -> dict[str, set[int | None]]:
+        """Gate -> overridden pages (None: whole document) for this exact output file."""
+        rows = self._conn.execute(
+            "SELECT gate, page FROM gate_overrides WHERE doc_id = ? AND output_sha = ?", (doc_id, output_sha)
+        ).fetchall()
+        out: dict[str, set[int | None]] = {}
+        for gate, page in rows:
+            out.setdefault(gate, set()).add(page)
+        return out
+
     # -- documents ---------------------------------------------------------------------------
 
     def register_document(self, sha256: str, path: str, format: str) -> str:
@@ -478,7 +525,7 @@ class Vault:
 
     def documents(self) -> list[dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT doc_id, sha256, path, format, state, gates FROM documents ORDER BY ingested_at, doc_id"
+            "SELECT doc_id, sha256, path, format, state, gates FROM documents ORDER BY rowid"
         ).fetchall()
         return [{"doc_id": r[0], "sha256": r[1], "path": r[2], "format": r[3], "state": r[4],
                  "gates": json.loads(r[5])} for r in rows]

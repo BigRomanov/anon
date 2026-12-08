@@ -35,6 +35,20 @@ def test_mapping_is_injective(mapper: NameMapper) -> None:
     assert not {f.lower() for f in fakes} & {s.lower() for s in surnames}
 
 
+def test_fake_never_reuses_a_word_of_an_unmapped_real_name(tmp_path: Path, secret: bytes) -> None:
+    """Tokens are mapped lazily, so a fake must also avoid real names that have no mapping yet."""
+    natural = NameMapper(Vault.create(tmp_path / "a.db", "k", "acme"), secret).map_surname("Williamson")
+    vault = Vault.create(tmp_path / "b.db", "k", "acme")
+    trust = vault.add_entity("investing_entity")
+    vault.add_alias(trust.id, f"{natural} Family Trust", f"{natural.lower()} family trust")
+    person = vault.add_entity("person")
+    vault.add_alias(person.id, f"mark.{natural.lower()}@gmail.com", f"mark.{natural.lower()}@gmail.com")
+    fake = NameMapper(vault, secret).map_surname("Williamson")
+    assert fake.lower() != natural.lower()
+    assert vault.is_token_taken("surname", natural.lower())
+    assert not vault.is_token_taken("surname", "family" + "x")   # a word only counts when whole
+
+
 def test_given_name_keeps_gender_when_known(mapper: NameMapper) -> None:
     from anon.fakes.names import _name_lists
 

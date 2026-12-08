@@ -141,12 +141,13 @@ def test_type0_tj_extract_and_rewrite(tmp_path: Path) -> None:
     ir = pdf_adapter.extract(src, "d")
     [span] = [s for s in ir.spans if s.source == "text"]
     assert span.text == "Sam ab"
-    pdf_adapter.rewrite(src, dst, {span.id: (span.loc, "Ama ba")}, [], {})
-    [out] = [s for s in pdf_adapter.extract(dst, "d").spans if s.source == "text"]
-    assert out.text == "Ama ba"
+    pdf_adapter.rewrite(src, dst, {span.id: (span.loc, [(0, 3, "Ama"), (4, 6, "ba")])}, [], {})
+    out = "".join(s.text for s in pdf_adapter.extract(dst, "d").spans if s.source == "text")
+    assert out == "Ama ba"
     with pikepdf.open(dst) as pdf:
-        [tj] = [i for i in pikepdf.parse_content_stream(pdf.pages[0]) if str(i.operator) == "TJ"]
-        assert float(tj.operands[0][1]) == -120     # kerning between the strings is kept
+        tjs = [i for i in pikepdf.parse_content_stream(pdf.pages[0]) if str(i.operator) == "TJ"]
+    numbers = [float(x) for tj in tjs for x in tj.operands[0] if not isinstance(x, pikepdf.String)]
+    assert -120 in numbers                          # kerning between the strings is kept
 
 
 def test_pdf_metadata_replaced_and_full_rewrite(tmp_path: Path) -> None:

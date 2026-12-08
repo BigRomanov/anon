@@ -7,6 +7,7 @@ records vector paths and images, which the signature detector uses.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
@@ -43,6 +44,8 @@ def _num(v: object) -> float:
 
 @dataclass
 class TextRun:
+    """One text-showing operator with the state it was drawn with. ``x0..y1`` is the device-space box."""
+
     op_index: int
     stream: str
     text: str
@@ -52,6 +55,33 @@ class TextRun:
     y0: float
     x1: float
     y1: float
+    font_name: str = ""
+    char_spacing: float = 0.0
+    word_spacing: float = 0.0
+    hscale: float = 1.0
+    rise: float = 0.0
+    matrix: Matrix = IDENTITY            # text space -> device space at the start of the operator
+    baseline: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)   # start x, y and end x, y
+
+
+DESCENT, ASCENT = -0.3, 1.0              # glyph extent around the baseline, in multiples of the font size
+
+
+def text_box(m: Matrix, x_from: float, x_to: float, size: float, rise: float) -> tuple[float, float, float, float]:
+    """Device-space box of text between two baseline positions (text space units)."""
+    corners = [apply(m, x, rise + dy * size) for x in (x_from, x_to) for dy in (DESCENT, ASCENT)]
+    xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def is_space(code: bytes) -> bool:
+    """Word spacing applies to the single-byte code 32 only."""
+    return code == b" "
+
+
+def glyph_advance(font: PdfFont, code: bytes, size: float, tc: float, tw: float, th: float) -> float:
+    w = font.widths.get(code, font.default_width) / 1000 * size
+    return (w + tc + (tw if is_space(code) else 0.0)) * th
 
 
 @dataclass
@@ -87,6 +117,7 @@ class _TextState:
     word_spacing: float = 0.0
     hscale: float = 1.0
     rise: float = 0.0
+    font_name: str = ""
 
 
 def strings_of(op: pikepdf.ContentStreamInstruction) -> list[bytes]:
@@ -103,7 +134,10 @@ def interpret(
     out: dict[str, StreamContent],
     ctm: Matrix = IDENTITY,
     font_cache: dict[int, PdfFont] | None = None,
+    state: _TextState | None = None,
 ) -> None:
+    """Walk one content stream. A Form XObject inherits the graphics state at its ``Do``, including the
+    text state (font, Tc, Tw, Tz, TL, Ts), so ``state`` carries it in."""
     font_cache = {} if font_cache is None else font_cache
     content = out.setdefault(stream_name, StreamContent())
     ops = pikepdf.parse_content_stream(stream_owner)
@@ -111,7 +145,7 @@ def interpret(
     xobjects = resources.get("/XObject", pikepdf.Dictionary())
 
     stack: list[tuple[Matrix, _TextState]] = []
-    ts = _TextState()
+    ts = _TextState(**vars(state)) if state is not None else _TextState()
     tm = tlm = IDENTITY
     path_start: int | None = None
     path_curves = 0
@@ -129,19 +163,20 @@ def interpret(
         font = ts.font
         if font is None:
             return
-        start = apply(mul(tm, ctm), 0, ts.rise)
+        m = mul(tm, ctm)
         advance = 0.0
         for raw, adj in zip(raw_strings, adjustments, strict=True):
             advance -= adj / 1000 * ts.size * ts.hscale
             for code in font.codes(raw):
-                w = font.widths.get(code, font.default_width) / 1000 * ts.size
-                spacing = ts.char_spacing + (ts.word_spacing if code in (b" ", b"\x00 ") else 0)
-                advance += (w + spacing) * ts.hscale
+                advance += glyph_advance(font, code, ts.size, ts.char_spacing, ts.word_spacing, ts.hscale)
         tm = mul((1, 0, 0, 1, advance, 0), tm)
-        end = apply(mul(tm, ctm), 0, ts.rise)
+        start, end = apply(m, 0, ts.rise), apply(m, advance, ts.rise)
         text = "".join(font.decode(r) for r in raw_strings)
-        content.runs.append(TextRun(index, stream_name, text, font, ts.size,
-                                    start[0], start[1], end[0], start[1] + ts.size))
+        box = text_box(m, 0, advance, ts.size, ts.rise)
+        content.runs.append(TextRun(index, stream_name, text, font, ts.size, *box, font_name=ts.font_name,
+                                    char_spacing=ts.char_spacing, word_spacing=ts.word_spacing,
+                                    hscale=ts.hscale, rise=ts.rise, matrix=m,
+                                    baseline=(start[0], start[1], end[0], end[1])))
 
     for index, instr in enumerate(ops):
         op = str(instr.operator)
@@ -155,7 +190,7 @@ def interpret(
         elif op == "BT":
             tm = tlm = IDENTITY
         elif op == "Tf":
-            ts.font, ts.size = font_for(str(args[0])), _num(args[1])
+            ts.font, ts.size, ts.font_name = font_for(str(args[0])), _num(args[1]), str(args[0])
         elif op == "TL":
             ts.leading = _num(args[0])
         elif op == "Tc":
@@ -220,7 +255,7 @@ def interpret(
             elif xobj.get("/Subtype") == "/Form":
                 form_matrix = tuple(_num(v) for v in xobj.get("/Matrix", [1, 0, 0, 1, 0, 0]))
                 interpret(xobj, xobj.get("/Resources", resources), f"{stream_name}{name}", out,
-                          mul(form_matrix, ctm), font_cache)  # type: ignore[arg-type]
+                          mul(form_matrix, ctm), font_cache, ts)  # type: ignore[arg-type]
 
 
 def page_contents(pdf: pikepdf.Pdf) -> list[dict[str, StreamContent]]:
@@ -236,10 +271,10 @@ def page_contents(pdf: pikepdf.Pdf) -> list[dict[str, StreamContent]]:
 def _separator(prev: TextRun | None, run: TextRun) -> str:
     if prev is None:
         return ""
-    same_line = abs(prev.y0 - run.y0) < 0.5 * max(run.size, 1)
+    same_line = abs(prev.baseline[1] - run.baseline[1]) < 0.5 * max(run.size, 1)
     if not same_line:
         return "\n"
-    gap = run.x0 - prev.x1
+    gap = run.baseline[0] - prev.baseline[2]
     return "" if gap < 0.15 * run.size else " "
 
 
@@ -258,7 +293,7 @@ def extract(path: Path, doc_id: str) -> DocumentIR:
                         loc=PdfLoc(page=page_no, stream=stream_name, op_index=run.op_index,
                                    bbox=(run.x0, run.y0, run.x1, run.y1)),
                         font=FontInfo(resource=run.font.resource, base_font=run.font.base_font,
-                                      size=run.size, glyphs=run.font.glyphs),
+                                      size=run.size, glyphs=run.font.glyphs, widths=run.font.char_widths()),
                         sep_before=_separator(prev, run) if prev is not None else "\n",
                     )
                     spans.append(span)
@@ -299,61 +334,317 @@ def _owners(page: pikepdf.Page) -> dict[str, pikepdf.Object]:
     return owners
 
 
-def _distribute(old_parts: list[str], new_text: str) -> list[str]:
-    """Split ``new_text`` over string operands in proportion to the old operand lengths."""
-    if len(old_parts) == 1:
-        return [new_text]
-    total = sum(len(p) for p in old_parts) or 1
-    out, pos = [], 0
-    for i, part in enumerate(old_parts):
-        take = len(new_text) - pos if i == len(old_parts) - 1 else round(len(part) / total * len(new_text))
-        out.append(new_text[pos:pos + take])
-        pos += take
+# Width fitting limits (design 6.4): horizontal scaling within 97-103 %, character spacing within 0.3 pt.
+TZ_RANGE = (0.97, 1.03)
+MAX_TC = 0.3
+
+
+class RewriteError(Exception):
+    pass
+
+
+@dataclass
+class Fallback:
+    """A standard font used when the embedded subset cannot draw a fake (design 7.2)."""
+
+    base_font: str
+
+    @property
+    def resource(self) -> str:
+        return "/AnonFb" + self.base_font.replace("-", "")
+
+    def widths(self) -> list[float]:
+        return _standard_widths(self.base_font)
+
+    def encode(self, text: str) -> bytes:
+        try:
+            return text.encode("cp1252")
+        except UnicodeEncodeError as exc:
+            raise RewriteError(f"Fallback font cannot draw {text!r}") from exc
+
+    def width(self, code: bytes) -> float:
+        return self.widths()[code[0]]
+
+    def dictionary(self, pdf: pikepdf.Pdf) -> pikepdf.Object:
+        widths = self.widths()
+        return pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name("/" + self.base_font),
+            Encoding=pikepdf.Name.WinAnsiEncoding, FirstChar=32, LastChar=255,
+            Widths=pikepdf.Array(widths[32:256]),
+        ))
+
+
+@functools.cache
+def _standard_widths(base_font: str) -> list[float]:
+    from reportlab.pdfbase.pdfmetrics import getFont  # Adobe core-font metrics (AFM), WinAnsi order
+
+    return [float(w) for w in getFont(base_font).widths]
+
+
+def fallback_metrics(base_font: str = "Helvetica") -> dict[str, float]:
+    """Characters a fallback font can draw, with widths: used to choose fakes when the subset can't."""
+    widths = _standard_widths(base_font)
+    out = {}
+    for code in range(32, 256):
+        try:
+            ch = bytes([code]).decode("cp1252")
+        except UnicodeDecodeError:
+            continue
+        if ch.isprintable():
+            out[ch] = widths[code]
     return out
 
 
-def _rewrite_operator(instr: pikepdf.ContentStreamInstruction, font: PdfFont, new_text: str):
+def fallback_for(base_font: str) -> Fallback:
+    name = base_font.split("+", 1)[-1].lower()
+    bold = "bold" in name or "black" in name or "heavy" in name
+    italic = "italic" in name or "oblique" in name
+    if any(k in name for k in ("courier", "mono", "consol")):
+        family = ("Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique")
+    elif any(k in name for k in ("times", "serif", "georgia", "garamond", "roman", "cambria", "book")) \
+            and "sans" not in name:
+        family = ("Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic")
+    else:
+        family = ("Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique")
+    return Fallback(family[bold + 2 * italic])
+
+
+@dataclass
+class _Glyph:
+    code: bytes
+    text: str
+    start: int            # character offset of ``text`` inside the operator's text
+    kern_before: float    # TJ adjustment right before this glyph, thousandths of text space
+
+
+def _glyphs(instr: pikepdf.ContentStreamInstruction, font: PdfFont) -> tuple[list[_Glyph], float]:
+    items = list(instr.operands[0]) if str(instr.operator) == "TJ" else [instr.operands[-1]]
+    glyphs, pending, pos = [], 0.0, 0
+    for item in items:
+        if isinstance(item, pikepdf.String):
+            for code in font.codes(bytes(item)):
+                text = font.decode(code)
+                glyphs.append(_Glyph(code, text, pos, pending))
+                pending, pos = 0.0, pos + len(text)
+        else:
+            pending += _num(item)
+    return glyphs, pending
+
+
+def _op(operator: str, *operands: object) -> pikepdf.ContentStreamInstruction:
+    def conv(v: object) -> object:
+        return round(v, 5) if isinstance(v, float) else v
+    return pikepdf.ContentStreamInstruction([conv(o) for o in operands], pikepdf.Operator(operator))
+
+
+def _show(items: list[object]) -> pikepdf.ContentStreamInstruction:
+    array = pikepdf.Array([pikepdf.String(i) if isinstance(i, bytes) else round(i, 4) for i in items])  # type: ignore[arg-type]
+    return pikepdf.ContentStreamInstruction([array], pikepdf.Operator("TJ"))
+
+
+@dataclass
+class Region:
+    """One replaced stretch of text: where it was, and how the fake was fitted into it."""
+
+    page: int
+    stream: str
+    op_index: int
+    bbox: tuple[float, float, float, float]
+    width: float              # original advance, text space
+    scale: float              # horizontal scaling factor applied (1.0 = none)
+    char_spacing: float       # extra character spacing applied, text space
+    overflow_pt: float        # how far the fake extends past the original box, device space
+    fallback: str | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        return {"page": self.page, "stream": self.stream, "op": self.op_index, "bbox": list(self.bbox),
+                "scale": round(self.scale, 4), "char_spacing": round(self.char_spacing, 4),
+                "overflow_pt": round(self.overflow_pt, 2), "fallback": self.fallback}
+
+
+def fit(target: float, natural: float, chars: int, th: float) -> tuple[float, float, float]:
+    """Scaling factor, extra Tc and remaining difference (text space) to draw ``natural`` in ``target``."""
+    if natural <= 0 or chars == 0:
+        return 1.0, 0.0, target - natural
+    factor = min(max(target / natural, TZ_RANGE[0]), TZ_RANGE[1])
+    if abs(factor - 1.0) < 1e-4:
+        factor = 1.0
+    scaled = natural * factor
+    dc = min(max((target - scaled) / (chars * th * factor), -MAX_TC), MAX_TC)
+    if abs(dc) < 1e-4:
+        dc = 0.0
+    return factor, dc, target - (scaled + chars * dc * th * factor)
+
+
+def rewrite_operator(instr: pikepdf.ContentStreamInstruction, run: TextRun,
+                     edits: list[tuple[int, int, str]], page: int,
+                     use_fallback: dict[str, Fallback]) -> tuple[list[pikepdf.ContentStreamInstruction], list[Region]]:
+    """Replace character ranges of one show operator.
+
+    The operator is split into segments: unchanged text is drawn with its original bytes, spacing and kerning,
+    so it renders exactly as before; each replaced range is drawn with the fake, fitted to the original width
+    with Tz and Tc, and followed by a kerning adjustment that puts the text position back where the original
+    left it. ``use_fallback`` collects the fallback fonts this operator needs (resource -> font).
+    """
+    font, size, tc, tw, th = run.font, run.size, run.char_spacing, run.word_spacing, run.hscale
+    glyphs, tail = _glyphs(instr, font)
     op = str(instr.operator)
-    if op == "TJ":
-        items = list(instr.operands[0])
-        string_positions = [i for i, it in enumerate(items) if isinstance(it, pikepdf.String)]
-        old_parts = [font.decode(bytes(items[i])) for i in string_positions]
-        for i, part in zip(string_positions, _distribute(old_parts, new_text), strict=True):
-            items[i] = pikepdf.String(font.encode(part))
-        return pikepdf.ContentStreamInstruction([pikepdf.Array(items)], instr.operator)
-    operands = list(instr.operands)
-    operands[-1] = pikepdf.String(font.encode(new_text))
-    return pikepdf.ContentStreamInstruction(operands, instr.operator)
+    out: list[pikepdf.ContentStreamInstruction] = []
+    if op == '"':
+        out += [_op("Tw", instr.operands[0]), _op("Tc", instr.operands[1]), _op("T*")]
+    elif op == "'":
+        out.append(_op("T*"))
+
+    def adv(g: _Glyph) -> float:
+        return glyph_advance(font, g.code, size, tc, tw, th)
+
+    def kern(k: float) -> float:
+        return -k / 1000 * size * th
+
+    # Glyph index ranges covered by each edit.
+    regions: list[tuple[int, int, str]] = []
+    for a, b, value in sorted(edits):
+        idx = [i for i, g in enumerate(glyphs) if g.start < b and a < g.start + max(len(g.text), 1)]
+        if not idx:
+            continue
+        i, j = idx[0], idx[-1]
+        new = glyphs[i].text[:max(0, a - glyphs[i].start)] + value + glyphs[j].text[max(0, b - glyphs[j].start):]
+        if regions and i <= regions[-1][1]:
+            raise RewriteError("Overlapping edits in one operator")
+        regions.append((i, j, new))
+
+    reports: list[Region] = []
+    cur: list[object] = []
+    pos = 0.0          # text-space x of the current point, relative to the operator start
+
+    def flush() -> None:
+        if cur:  # adjustments alone are kept too: they move the text position
+            out.append(_show(cur))
+        cur.clear()
+
+    def add_glyph(g: _Glyph, with_kern: bool = True) -> None:
+        nonlocal pos
+        if with_kern and g.kern_before:
+            cur.append(g.kern_before)
+            pos += kern(g.kern_before)
+        if cur and isinstance(cur[-1], bytes):
+            cur[-1] = cur[-1] + g.code
+        else:
+            cur.append(g.code)
+        pos += adv(g)
+
+    k = 0
+    for i, j, new in regions:
+        while k < i:
+            add_glyph(glyphs[k])
+            k += 1
+        if glyphs[i].kern_before:
+            cur.append(glyphs[i].kern_before)
+            pos += kern(glyphs[i].kern_before)
+        flush()
+        target = sum(adv(glyphs[n]) for n in range(i, j + 1)) + sum(kern(glyphs[n].kern_before)
+                                                                    for n in range(i + 1, j + 1))
+        if font.can_encode(new):
+            codes, fb = font.codes(font.encode(new)), None
+            natural = sum(glyph_advance(font, c, size, tc, tw, th) for c in codes)
+        else:
+            fb = fallback_for(font.base_font)
+            raw = fb.encode(new)
+            codes = [raw[n:n + 1] for n in range(len(raw))]
+            natural = sum((fb.width(c) / 1000 * size + tc + (tw if is_space(c) else 0)) * th for c in codes)
+            use_fallback[fb.resource] = fb
+        factor, dc, rest = fit(target, natural, len(codes), th)
+        if factor != 1.0:
+            out.append(_op("Tz", th * factor * 100))
+        if dc:
+            out.append(_op("Tc", tc + dc))
+        if fb is not None:
+            out.append(_op("Tf", pikepdf.Name(fb.resource), size))
+        compensation = -rest / (size * th * factor) * 1000 if size else 0.0
+        out.append(_show([b"".join(codes)] + ([compensation] if abs(compensation) > 1e-6 else [])))
+        if fb is not None:
+            out.append(_op("Tf", pikepdf.Name(run.font_name), size))
+        if dc:
+            out.append(_op("Tc", tc))
+        if factor != 1.0:
+            out.append(_op("Tz", th * 100))
+        device_per_unit = abs(complex(run.matrix[0], run.matrix[1])) or 1.0
+        reports.append(Region(page, run.stream, run.op_index, text_box(run.matrix, pos, pos + target, size, run.rise),
+                              target, factor, dc, max(0.0, -rest) * device_per_unit, fb.base_font if fb else None))
+        pos += target
+        k = j + 1
+    while k < len(glyphs):
+        add_glyph(glyphs[k])
+        k += 1
+    if tail:
+        cur.append(tail)
+    flush()
+    return out, reports
+
+
+def _font_resources(owner: pikepdf.Object, page: pikepdf.Page, is_page: bool) -> pikepdf.Dictionary:
+    if is_page:
+        if "/Resources" not in page.obj:
+            page.obj.Resources = page.resources  # materialize inherited resources on the page
+        resources = page.obj.Resources
+    else:
+        if "/Resources" not in owner:
+            owner.Resources = pikepdf.Dictionary()
+        resources = owner.Resources
+    if "/Font" not in resources:
+        resources.Font = pikepdf.Dictionary()
+    return resources.Font
 
 
 def rewrite(
     src: Path,
     dst: Path,
-    span_text: dict[str, tuple[PdfLoc, str]],
+    span_edits: dict[str, tuple[PdfLoc, list[tuple[int, int, str]]]],
     removals: list[tuple[int, str, int, int]],
     metadata: dict[str, str],
-) -> None:
-    """Write ``src`` to ``dst`` with new text for the given show operators, signature ops removed and
-    metadata values replaced. Saved as a full rewrite, so earlier incremental revisions are dropped."""
+) -> list[Region]:
+    """Write ``src`` to ``dst`` with the given character ranges of show operators replaced, signature ops
+    removed and metadata values replaced. Returns the replaced regions with their fitting.
+
+    Saved as a full rewrite with a deterministic /ID, so earlier incremental revisions are dropped and the
+    same input and map always give the same bytes.
+    """
+    regions: list[Region] = []
     with pikepdf.open(src) as pdf:
         contents = page_contents(pdf)
+        fallback_objs: dict[str, pikepdf.Object] = {}
         for page_no, page in enumerate(pdf.pages):
-            edits = {(loc.stream, loc.op_index): text for loc, text in span_text.values() if loc.page == page_no}
+            edits = {(loc.stream, loc.op_index): e for loc, e in span_edits.values() if loc.page == page_no}
             cuts = [(s, a, b) for p, s, a, b in removals if p == page_no]
             if not edits and not cuts:
                 continue
-            fonts = {(name, run.op_index): run.font for name, c in contents[page_no].items() for run in c.runs}
+            runs = {(name, run.op_index): run for name, c in contents[page_no].items() for run in c.runs}
             for stream_name, owner in _owners(page).items():
-                stream_edits = {i: t for (s, i), t in edits.items() if s == stream_name}
+                stream_edits = {i: e for (s, i), e in edits.items() if s == stream_name}
                 stream_cuts = [(a, b) for s, a, b in cuts if s == stream_name]
                 if not stream_edits and not stream_cuts:
                     continue
                 ops = list(pikepdf.parse_content_stream(owner))
-                for index, text in stream_edits.items():
-                    ops[index] = _rewrite_operator(ops[index], fonts[(stream_name, index)], text)
                 removed = {i for a, b in stream_cuts for i in range(a, b + 1)}
-                ops = [instr for i, instr in enumerate(ops) if i not in removed]
-                data = pikepdf.unparse_content_stream(ops)
+                new_ops: list[pikepdf.ContentStreamInstruction] = []
+                needed: dict[str, Fallback] = {}
+                for index, instr in enumerate(ops):
+                    if index in removed:
+                        continue
+                    if index in stream_edits:
+                        replaced, found = rewrite_operator(instr, runs[(stream_name, index)], stream_edits[index],
+                                                           page_no, needed)
+                        new_ops += replaced
+                        regions += found
+                    else:
+                        new_ops.append(instr)
+                if needed:
+                    font_dict = _font_resources(owner, page, stream_name == "page")
+                    for resource, fb in needed.items():
+                        if resource not in fallback_objs:
+                            fallback_objs[resource] = fb.dictionary(pdf)
+                        font_dict[resource] = fallback_objs[resource]
+                data = pikepdf.unparse_content_stream(new_ops)
                 if stream_name == "page":
                     page.contents_coalesce()
                     page.obj.Contents.write(data)
@@ -366,4 +657,5 @@ def rewrite(
                     pdf.Root.Metadata.write(value.encode("utf-8"))
             else:
                 pdf.docinfo[pikepdf.Name(key)] = value
-        pdf.save(dst)
+        pdf.save(dst, deterministic_id=True)
+    return regions

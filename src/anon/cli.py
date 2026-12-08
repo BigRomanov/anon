@@ -373,6 +373,14 @@ def review_add(ctx: typer.Context, text: Annotated[str, typer.Argument(help="The
     _review_action(ctx, run)
 
 
+@review_app.command("override")
+def review_override(ctx: typer.Context, doc: Annotated[str, typer.Argument(help="Document id or file name.")],
+                    gate: Annotated[str, typer.Argument(help="visual_diff or structural_diff")],
+                    page: Annotated[int | None, typer.Option(help="Only this page (1-based).")] = None) -> None:
+    """Accept a failed visual or structural check for the current output only (the leak scan has no override)."""
+    _review_action(ctx, lambda s: s.override_gate(doc, gate, page))
+
+
 @rules_app.callback()
 def rules_main(ctx: typer.Context, client: ClientOption = None) -> None:
     ctx.obj = client

@@ -48,8 +48,11 @@ def run_all(src: Path, files: list[str] | None = None) -> workspace.ClientWorksp
 
 
 def output_text(path: Path) -> str:
+    """Text as a reader extracts it (blocks joined with layout separators), then every other layer."""
     fmt = {".pdf": "pdf", ".xlsx": "xlsx", ".csv": "csv"}[path.suffix]
-    return verify.readable_layers(path, fmt)
+    ir = verify.extract(path, fmt)
+    blocks = "\n".join(ir.block_text(b)[0] for b in ir.blocks)
+    return blocks + "\n" + verify.readable_layers(path, fmt)
 
 
 def test_all_documents_verified_and_private_values_gone(synthetic: Path) -> None:
@@ -75,6 +78,7 @@ def test_fakes_are_consistent_across_formats(synthetic: Path) -> None:
     pdf_text = output_text(ws.output / "capital_call_1.pdf")
     fake_name = re.search(r"To: (.+)", pdf_text).group(1).strip()
     fake_surname = fake_name.split()[-1]
+    assert f"Dear {fake_name}, please fund your share" in pdf_text    # bold run inside a regular sentence
     assert f"{fake_surname} Family Trust" in pdf_text
     assert f"{fake_name.split()[0].lower()}.{fake_surname.lower()}@gmail.com" in pdf_text
     assert PdfReader(ws.output / "capital_call_1.pdf").metadata["/Author"] == fake_name

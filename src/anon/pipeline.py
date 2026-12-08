@@ -85,11 +85,12 @@ def _pieces(ir: DocumentIR, det: Detection) -> list[list[Any]]:
             if s < det.end and det.start < e]
 
 
-def _glyphs(ir: DocumentIR, pieces: list[list[Any]]) -> list[str | None]:
+def _fonts(ir: DocumentIR, pieces: list[list[Any]]) -> list[dict[str, float] | None]:
+    """For each piece, the characters its PDF font can draw with their widths (None: any character)."""
     out = []
     for sid, _, _ in pieces:
         font = ir.span(sid).font
-        out.append("".join(sorted(font.glyphs)) if font else None)
+        out.append(dict(sorted(font.widths.items())) if font else None)
     return out
 
 
@@ -145,7 +146,7 @@ def _occurrence_row(ir: DocumentIR, vault: Vault, resolver: Resolver, policy: Po
     return {
         "entity_id": entity_id,
         "locator": {"block": det.block_id, "start": det.start, "end": det.end, "pieces": pieces,
-                    "glyphs": _glyphs(ir, pieces)},
+                    "fonts": _fonts(ir, pieces)},
         "action": decision.action, "surface": det.text, "confidence": det.confidence,
         "detector": det.detector, "status": status, "reason": det.reason,
     }
@@ -260,11 +261,11 @@ class ApplyResult:
         return self.output is not None
 
 
-def _entity_glyphsets(vault: Vault) -> dict[str, list[frozenset[str] | None]]:
-    out: dict[str, list[frozenset[str] | None]] = defaultdict(list)
+def entity_fonts(vault: Vault) -> dict[str, list[dict[str, float] | None]]:
+    """Entity id -> the font of every known occurrence (character -> width), for glyph and width fitting."""
+    out: dict[str, list[dict[str, float] | None]] = defaultdict(list)
     for occ in vault.occurrences():
-        for g in occ["locator"].get("glyphs") or []:
-            out[occ["entity_id"]].append(frozenset(g) if g is not None else None)
+        out[occ["entity_id"]] += occ["locator"].get("fonts") or []
     return out
 
 
@@ -303,6 +304,21 @@ def map_file_name(name: str, vault: Vault, factory: FakeFactory) -> str:
     return "".join(out) + dot + ext
 
 
+OVERRIDABLE_GATES = ("visual_diff", "structural_diff")
+SIGNATURE_PAD_PT = 2.0      # stroke width around a removed signature path
+
+
+def _render_fake(factory: FakeFactory, occ: dict[str, Any], fonts: list[dict[str, float] | None]) -> tuple[str, bool]:
+    """The fake for an occurrence, and whether it needs the fallback font (no fake fits the subset)."""
+    try:
+        return factory.render(occ["entity_id"], occ["type"], occ["surface"], fonts or [None]), False
+    except (RenderError, FakeGenerationError):
+        if not any(f is not None for f in fonts):
+            raise
+    # No fake can be drawn with the embedded subset: choose one for the standard fallback font instead.
+    return factory.render(occ["entity_id"], occ["type"], occ["surface"], [pdf_adapter.fallback_metrics()]), True
+
+
 def apply_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, Any], factory: FakeFactory,
                    policy: Policy) -> ApplyResult:
     if doc["state"] not in ("approved", "failed", "verified", "stale"):
@@ -310,25 +326,31 @@ def apply_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, A
     src = ws.originals / doc["path"]
     ir = EXTRACTORS[doc["format"]](src, doc["doc_id"])
     occurrences = [o for o in vault.occurrences(doc["doc_id"]) if o["status"] in ("auto", "accepted")]
-    glyphsets = _entity_glyphsets(vault)
+    fonts = entity_fonts(vault)
 
     edits: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
     removals: list[tuple[int, str, int, int]] = []
+    removal_boxes: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
     rendered: set[str] = set()
     problems: list[str] = []
+    fallback_entities: set[str] = set()
     for occ in occurrences:
         loc = occ["locator"]
         if occ["action"] == "remove":
             removals.append((loc["page"], loc["stream"], loc["op_start"], loc["op_end"]))
+            x0, y0, x1, y1 = loc["bbox"]
+            pad = SIGNATURE_PAD_PT
+            removal_boxes[loc["page"]].append((x0 - pad, y0 - pad, x1 + pad, y1 + pad))
             continue
         if occ["action"] != "replace":
             continue
         try:
-            fake = factory.render(occ["entity_id"], occ["type"], occ["surface"],
-                                  glyphsets.get(occ["entity_id"]) or [None])
+            fake, fallback = _render_fake(factory, occ, fonts.get(occ["entity_id"], []))
         except (RenderError, FakeGenerationError) as exc:
             problems.append(f"{occ['type']} occurrence {occ['id']}: {exc}")
             continue
+        if fallback:
+            fallback_entities.add(occ["entity_id"])
         rendered.add(fake)
         for sid, a, b, text in _distribute(loc["pieces"], occ["surface"], fake, ir):
             edits[sid].append((a, b, text))
@@ -347,30 +369,89 @@ def apply_document(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, A
     if problems:
         gates = {"render": {"passed": False, "problems": problems}}
         vault.set_document_state(doc["doc_id"], "failed", gates)
+        write_report(ws, vault, doc, None, gates, [])
         return ApplyResult(doc["doc_id"], None, gates)
 
+    regions: list[pdf_adapter.Region] = []
     spans = {sid: (ir.span(sid).loc, value) for sid, value in new_text.items()}
     if doc["format"] == "csv":
         csv_adapter.rewrite(src, candidate, spans)  # type: ignore[arg-type]
     elif doc["format"] == "xlsx":
         xlsx_adapter.rewrite(src, candidate, spans)  # type: ignore[arg-type]
     else:
-        pdf_spans = {sid: v for sid, v in spans.items() if v[0].kind == "pdf"}
+        pdf_edits = {sid: (ir.span(sid).loc, sorted(e)) for sid, e in edits.items() if ir.span(sid).loc.kind == "pdf"}
         meta = {v[0].key: v[1] for v in spans.values() if v[0].kind == "pdf_meta"}  # type: ignore[union-attr]
-        pdf_adapter.rewrite(src, candidate, pdf_spans, removals, meta)  # type: ignore[arg-type]
+        try:
+            regions = pdf_adapter.rewrite(src, candidate, pdf_edits, removals, meta)  # type: ignore[arg-type]
+        except pdf_adapter.RewriteError as exc:
+            gates = {"render": {"passed": False, "problems": [str(exc)]}}
+            vault.set_document_state(doc["doc_id"], "failed", gates)
+            write_report(ws, vault, doc, None, gates, [])
+            return ApplyResult(doc["doc_id"], None, gates)
 
-    gates = run_gates(vault, policy, doc, ir, candidate, new_text, rendered)
-    if all(g["passed"] for g in gates.values()):
-        output = ws.output / out_name
+    allowed: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list, removal_boxes)
+    for region in regions:
+        allowed[region.page].append(region.bbox)
+    gates = run_gates(vault, policy, doc, ir, candidate, new_text, rendered, allowed, src)
+    gates = apply_overrides(vault, doc["doc_id"], gates, _sha256(candidate))
+    passed = all(g["passed"] for g in gates.values())
+    output = ws.output / out_name if passed else None
+    if output is not None:
         shutil.copyfile(candidate, output)
-        vault.set_document_state(doc["doc_id"], "verified", gates)
-        return ApplyResult(doc["doc_id"], output, gates)
-    vault.set_document_state(doc["doc_id"], "failed", gates)
-    return ApplyResult(doc["doc_id"], None, gates)
+    vault.set_document_state(doc["doc_id"], "verified" if passed else "failed", gates)
+    write_report(ws, vault, doc, output, gates, regions)
+    return ApplyResult(doc["doc_id"], output, gates)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def apply_overrides(vault: Vault, doc_id: str, gates: dict[str, Any], candidate_sha: str) -> dict[str, Any]:
+    """Reviewer overrides for the visual and structural gates, valid only for this exact candidate file."""
+    overrides = vault.gate_overrides(doc_id, candidate_sha)
+    for name, gate in gates.items():
+        gate["candidate"] = candidate_sha
+        if gate["passed"] or name not in OVERRIDABLE_GATES or name not in overrides:
+            continue
+        pages = overrides[name]
+        failing = set(gate.get("pages", [])) if name == "visual_diff" else set()
+        if None in pages or failing <= pages:
+            gate["passed"], gate["overridden"] = True, True
+    return gates
+
+
+def write_report(ws: workspace.ClientWorkspace, vault: Vault, doc: dict[str, Any], output: Path | None,
+                 gates: dict[str, Any], regions: list[pdf_adapter.Region]) -> Path:
+    """Per-document JSON report. It holds entity ids, types and fakes only, never original values."""
+    occurrences = vault.occurrences(doc["doc_id"])
+    actions: dict[str, int] = defaultdict(int)
+    for occ in occurrences:
+        actions[occ["action"] if occ["status"] != "rejected" else "kept_by_reviewer"] += 1
+    replaced = sorted({(o["entity_id"], o["type"]) for o in occurrences if o["action"] == "replace"
+                       and o["status"] in ("auto", "accepted")})
+    report = {
+        "doc_id": doc["doc_id"], "format": doc["format"], "output": output.name if output else None,
+        "state": "verified" if output else "failed", "actions": dict(actions),
+        "replaced_entities": [{"entity": e, "type": t, "fake": vault.get_fake(e)} for e, t in replaced],
+        "reviewed": sum(o["status"] in ("accepted", "rejected") for o in occurrences),
+        "fitting": {
+            "regions": len(regions),
+            "scaled": sum(r.scale != 1.0 for r in regions),
+            "fallbacks": [r.as_dict() for r in regions if r.fallback],
+            "overflows": [r.as_dict() for r in regions if r.overflow_pt > verify.BOX_PAD_PT],
+        },
+        "gates": gates,
+    }
+    path = ws.reports / f"{doc['doc_id']}.json"
+    path.write_text(json.dumps(report, indent=1, sort_keys=True))
+    return path
 
 
 def run_gates(vault: Vault, policy: Policy, doc: dict[str, Any], ir: DocumentIR, candidate: Path,
-              new_text: dict[str, str], rendered: set[str]) -> dict[str, Any]:
+              new_text: dict[str, str], rendered: set[str],
+              allowed: dict[int, list[tuple[float, float, float, float]]] | None = None,
+              original: Path | None = None) -> dict[str, Any]:
     # Values kept on purpose (public, or rejected by a reviewer) are not leaks in this document.
     kept = [o["surface"] for o in vault.occurrences(doc["doc_id"]) if o["action"] == "keep" and o["surface"]]
     public = vault.public_aliases() + kept
@@ -387,6 +468,8 @@ def run_gates(vault: Vault, policy: Policy, doc: dict[str, Any], ir: DocumentIR,
                         load_rules(vault).allowed_phrases),
         verify.structural_diff(ir, output_ir, expected),
     ]
+    if doc["format"] == "pdf" and original is not None:
+        results.insert(2, verify.visual_diff(original, candidate, allowed or {}))
     return {r.name: r.as_dict() for r in results}
 
 
